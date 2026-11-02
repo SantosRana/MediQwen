@@ -602,8 +602,8 @@ Rules:
 def run_vector_search(state: AgentState) -> Dict[str, Any]:
     """
     Node 4: Contextual Vector Search.
-    Executes ONLY when requires_retrieval == True and resolves query using clinical_subject.
-    Applies query normalization to remove conversational structure while retaining clinical terms.
+    Executes ONLY when requires_retrieval == True.
+    Uses resolve_query_intent() and build_local_query() to construct vector search strings.
     """
     logger.info("=== [Node: Local Vector Retrieval] ===")
     start_time = time.perf_counter()
@@ -621,33 +621,24 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
     user_query = state.get("user_query", "").strip()
     clinical_subject = state.get("clinical_subject")
 
-    # Prepend clinical_subject ONLY if it isn't already present as a standalone word
-    if (
-        clinical_subject
-        and not re.search(
-            rf"\b{re.escape(clinical_subject)}\b",
-            user_query,
-            flags=re.IGNORECASE,
-        )
-    ):
-        raw_query = f"{clinical_subject} {user_query}"
-    else:
-        raw_query = user_query
+    # 1. Resolve QueryIntent once for this retrieval step
+    intent = resolve_query_intent(
+        user_query=user_query,
+        clinical_subject=clinical_subject,
+    )
 
-    search_query = normalize_query(raw_query)
-    logger.info("Targeted RAG query: '%s'", search_query)
+    # 2. Build local query optimized for BGE embedding similarity (d <= 0.55)
+    search_query = build_local_query(intent)
+    logger.info("Targeted Local RAG query: '%s'", search_query)
     
     search_results = []
     top_distance = 1.0
     
     try:
-        logger.info("🔍 Executing Normalized Vector Search | Raw: '%s' -> Clean: '%s'", raw_query, search_query)
-        
         # Execute hybrid search with strict distance score ceiling (d <= 0.55)
         search_results = vector_store.hybrid_search(query=search_query, k=3, score_threshold=0.55) or []
         
         if search_results:
-            # Extract top distance score for logging/metrics
             top_distance = float(search_results[0].metadata.get("score", 0.35))
             logger.info("📊 Top candidate match distance score: %.4f", top_distance)
         else:
@@ -663,6 +654,7 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
     logger.info("⏱️ Vector Retrieval Complete | Latency: %.2f ms | Retained Chunks: %d", elapsed_ms, len(retrieved_chunks))
     
     return {
+        "intent": intent,
         "retrieved_context": retrieved_chunks,
         "context_sources": sources,
         "retrieval_query": search_query,
@@ -674,10 +666,8 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
 def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     """
     Node 5: Trusted Web Search Fallback Engine.
-
-    Web retrieval is strictly intent-driven. Executes trusted web retrieval with
-    clinical intent normalization, multi-source round-robin interleaving, and 
-    validated vector store caching when local retrieval yields zero candidates.
+    Executes when local retrieval yields zero candidates.
+    Uses build_web_query() and resolve_search_domain() for clean, structured retrieval.
     """
     logger.info("=== [Node: Live Web Search Fallback] ===")
     start_time = time.time()
@@ -699,45 +689,25 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         }
 
     # =============================================================
-    # STEP 2 — CONTEXT-AWARE QUERY CONSTRUCTION & INTENT MAPPING
+    # STEP 2 — INTENT RESOLUTION & QUERY CONSTRUCTION
     # =============================================================
-    clean_query = normalize_query(user_query)
+    # Reuse intent object from state if available, or resolve fresh
+    intent = state.get("intent") or resolve_query_intent(
+        user_query=user_query,
+        clinical_subject=clinical_subject,
+    )
 
-    if clinical_subject:
-        # Strip conversational intent fillers to build focused keyword search queries
-        query_lower = user_query.lower()
+    # 1. Build web query (Topic + Intent template or relational string)
+    search_target = build_web_query(intent)
 
-        if any(k in query_lower for k in [
-            "treat", "treatment", "cure", "management", "relief"
-        ]):
-            search_query = f"{clinical_subject} treatment"
+    # 2. Safety Fallback: If standalone builder returned "" (topic missing), default to clean_query
+    if not search_target:
+        search_target = intent.clean_query
 
-        elif any(k in query_lower for k in [
-            "symptom", "symptoms", "sign", "signs", "cause", "causes", "trigger", "triggers"
-        ]):
-            search_query = f"{clinical_subject} symptoms causes"
+    # 3. Resolve search domain ('clinical' vs 'nutrition')
+    search_domain = resolve_search_domain(intent)
 
-        elif any(k in query_lower for k in [
-            "prevent", "prevention", "preventive"
-        ]):
-            search_query = f"{clinical_subject} prevention"
-
-        else:
-            search_query = f"{clinical_subject} {clean_query}".strip()
-    else:
-        search_query = clean_query
-
-    logger.info("🔍 Context-resolved web search query: '%s'", search_query)
-    
-    # 3. Domain Intent Detection & Search Target Scoping
-    search_domain = detect_search_domain(search_query)
-
-    if search_domain == "nutrition":
-        logger.info("🥗 Scoping search intent execution to nutrition domains.")
-        search_target = f"{search_query} diet nutrition"
-    else:
-        logger.info("🩺 Scoping search intent execution to clinical domains.")
-        search_target = search_query
+    logger.info("🔍 Scoped Web Target: '%s' | Domain: '%s'", search_target, search_domain)
 
     # Fetch whitelisted target URLs
     target_urls = web_scraper.fetch_whitelisted_urls(
@@ -761,7 +731,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         return {
             "retrieved_context": [],
             "context_sources": [],
-            "retrieval_query": search_query,
+            "retrieval_query": search_target,
             "risk_level": active_graph_risk,
             "show_risk_badge": False
         }
@@ -769,7 +739,6 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     # =============================================================
     # STEP 5 — SCRAPE, PARSE & CACHE
     # =============================================================
-    # Accumulate chunks by source name to preserve source diversity
     source_chunks_map: Dict[str, List[str]] = {}
     context_sources = []
 
@@ -785,7 +754,6 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                 "Trusted Source"
             )
 
-            # Extract source information early before try/cache blocks
             source_info = TRUSTED_WEB_SOURCES.get(
                 matched_domain,
                 {"name": "Trusted Source", "score": 7}
@@ -802,7 +770,6 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                 if existing_cache and existing_cache.get("ids"):
                     cached_docs = existing_cache.get("documents", [])
 
-                    # Quality filter: validate cached chunks before reusing
                     valid_cached = [
                         doc
                         for doc in cached_docs
@@ -832,7 +799,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             raw_chunks = (
                 web_scraper.scrape_to_structured_markdown(
                     url,
-                    query_condition=clinical_subject or search_query
+                    query_condition=clinical_subject or search_target
                 )
                 or []
             )
@@ -894,7 +861,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                     url=url,
                     condition=existing_meta.get("condition", condition),
                     section=existing_meta.get("section_header", "Overview"),
-                    trust_score=source_info["score"],  # Dynamic score lookup (10, 9, 8, or default 7)
+                    trust_score=source_info["score"],
                     risk=active_graph_risk,
                     category=(
                         "Diet & Nutrition"
@@ -934,7 +901,6 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     retrieved_context = []
     selected_sources = []
 
-    # Interleave 1 chunk per institutional source until capped or exhausted
     while (
         len(retrieved_context) < MAX_WEB_CHUNKS
         and any(source_chunks_map.values())
@@ -964,7 +930,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     return {
         "retrieved_context": retrieved_context,
         "context_sources": context_sources,
-        "retrieval_query": search_query,
+        "retrieval_query": search_target,
         "risk_level": active_graph_risk,
         "show_risk_badge": search_domain != "nutrition"
     }

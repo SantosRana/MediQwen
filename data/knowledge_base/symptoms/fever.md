@@ -2,7 +2,6 @@
 source: NHS
 url: https://www.nhs.ukHere’s the **combined YAML + Markdown file** for **High Temperature (Fever) in Adults and Children**, merged into one structured dataset for MediGemma:
 
-```md
 ---
 source: NHS
 url: https://www.nhs.uk/symptoms/fever-in-adults, https://www.nhs.uk/symptoms/fever-in-children

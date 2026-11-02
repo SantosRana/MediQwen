@@ -48,15 +48,27 @@ def initialize_embeddings(
 def normalize_vectors(vectors: np.ndarray) -> np.ndarray:
     """
     Normalize embedding vectors to unit length.
-    """
-    vectors = np.array(vectors)
-    if vectors.ndim == 1:  # single vector
-        return vectors / np.linalg.norm(vectors)
-    elif vectors.ndim == 2:  # batch of vectors
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        return vectors / norms
-    else:
-        raise ValueError("Input must be 1D or 2D array of vectors")
+        """
+        
+    vectors = np.asarray(vectors, dtype=np.float32)
+
+    if vectors.ndim not in (1, 2):
+        raise ValueError("Expected a 1D or 2D array of vectors")
+
+    if not np.isfinite(vectors).all():
+        raise ValueError("Embedding vectors contain NaN or infinity")
+
+    # Handle single 1D vector (e.g. embed_query)
+    if vectors.ndim == 1:
+        norm = np.linalg.norm(vectors)
+        if norm == 0:
+            return vectors
+        return vectors / norm
+        
+    # Handle 2D matrix of vectors (e.g. embed_documents)
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    norms[norms == 0] = 1e-12  # Avoid division by zero
+    return vectors / norms
 
 if __name__ == "__main__":
     # Initialize embeddings
@@ -70,12 +82,12 @@ if __name__ == "__main__":
     doc_vecs = embeddings.embed_documents([test_sentence])
     doc_vecs = normalize_vectors(np.array(doc_vecs))
     print(f"✅ Sample document embedding shape: {doc_vecs.shape}")
-    print(f"✅ Sample document embedding (first 5 values): {doc_vecs[0][:5]}")
+    print(f"✅ Sample document embedding (first 15 values): {doc_vecs[0][:15]}")
     
     # Query embedding
     query_vec = embeddings.embed_query(test_sentence)
     query_vec = normalize_vectors(np.array([query_vec]))[0]
     
     print(f"✅ Sample embedding shape: {query_vec.shape}")
-    print(f"✅ Sample embedding (first 5 values): {query_vec[:5]}")
+    print(f"✅ Sample embedding (first 15 values): {query_vec[:15]}")
     

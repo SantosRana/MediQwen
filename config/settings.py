@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 
+
 # Model Configuration
 MODEL_ID = "mediqwen:latest"  # Direct Ollama /api/chat model naming
 
@@ -326,3 +327,22 @@ DYNAMIC_SUBJECT_PATTERNS = [
         re.IGNORECASE,
     ),
 ]
+
+STOPWORDS = {
+    "i", "me", "my", "myself", "we", "our", "ours", "you", "your", "yours", 
+    "he", "him", "his", "she", "her", "it", "its", "they", "them", "their", 
+    "a", "an", "the", "is", "am", "are", "was", "were", "be", "been", "being", 
+    "have", "has", "had", "do", "does", "did", "can", "could", "should", "would",
+    "to", "of", "in", "for", "on", "with", "at", "by", "from", "up", "about", 
+    "into", "over", "after", "this", "that", "these", "those"
+}
+
+# Expanded Scaffold Set: Combined stop words + conversational query starters
+_SCAFFOLD_WORDS = STOPWORDS | {
+    "what", "whats", "how", "when", "where", "which", "who", "why", "and", "or",
+    "tell", "please", "any", "some", "there", "available", "know", "explain",
+    "give", "list", "info", "information",
+    # contraction fragments
+    "s", "ve", "re", "ll", "d", "t", "m",
+    "ive", "im", "dont", "isnt", "cant", "wont", "didnt", "doesnt", "thats", "theres",
+}

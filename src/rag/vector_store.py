@@ -1,104 +1,138 @@
 """
 ChromaDB Vector Store for Medical RAG
-Handles embedding, storage, and retrieval of medical documents.
+Handles embedding, storage, and true hybrid retrieval (BGE + BM25 + RRF + MMR) of medical documents.
 """
-import os
 import logging
-from typing import List, Dict, Optional
-from pathlib import Path
+import os
+import re
+from typing import List, Dict, Optional, Any, Tuple, Set
 import numpy as np
+from rank_bm25 import BM25Okapi
+
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 import chromadb
-from chromadb.config import Settings
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from config.settings import (
-    CHROMA_PERSIST_DIR, 
-    CHROMA_COLLECTION_NAME, 
+    CHROMA_PERSIST_DIR,
+    CHROMA_COLLECTION_NAME,
     EMBEDDING_MODEL
 )
 from models.embeddings import initialize_embeddings, normalize_vectors
-from typing import Dict, Iterable, List, Union, Sequence
 from dataclasses import asdict
 from rag.knowledge_base import MedicalChunk
-
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
 
 logger = logging.getLogger(__name__)
 
 
+class RetrievalError(RuntimeError):
+    """Backend failure during retrieval (distinct from 'no relevant chunks')."""
+
+
+# ---------------------------------------------------------------------------
+# Subject gate helpers
+# ---------------------------------------------------------------------------
+# A chunk is "about" a condition only if a NON-generic query word appears in its
+# condition/title metadata. Question words and generic medical words (symptoms,
+# treatment, ...) can never establish that match. Tune _GENERIC_WORDS as needed.
+_SUBJECT_FIELDS = ("condition", "doc_title")  # metadata fields that name what a chunk is about
+
+_GENERIC_WORDS = {
+    # question / filler words
+    "what", "which", "who", "whom", "when", "where", "why", "how", "is", "are", "was", "were",
+    "be", "been", "am", "do", "does", "did", "can", "could", "should", "would", "will", "may",
+    "might", "i", "me", "my", "we", "you", "your", "he", "she", "it", "they", "them", "a", "an",
+    "the", "of", "in", "on", "at", "to", "for", "with", "by", "from", "about", "and", "or", "if",
+    "this", "that", "these", "those", "have", "has", "had", "get", "got", "tell", "please", "any",
+    "some", "there", "know", "explain", "give", "list", "available", "option", "options",
+    # generic medical words
+    "symptom", "sign", "cause", "treatment", "treat", "therapy", "prevention", "prevent",
+    "diagnosis", "diagnose", "management", "manage", "risk", "factor", "complication",
+    "overview", "guidance", "information", "info", "advice", "help", "medicine", "medication",
+    "drug", "condition", "disease", "disorder", "syndrome", "infection", "illness", "problem",
+    "pain", "health", "care", "doctor", "patient", "type",
+}
+
+
+def _stem(token: str) -> str:
+    """Tiny plural fold applied to both sides, so it only needs to be consistent."""
+    return token[:-1] if len(token) > 3 and token.endswith("s") and not token.endswith("ss") else token
+
+
+_GENERIC = {_stem(w) for w in _GENERIC_WORDS}
+
+
+def _content_tokens(text: str) -> Set[str]:
+    """Meaningful (non-generic) tokens of a text."""
+    tokens = {_stem(t) for t in re.findall(r"\w+", (text or "").lower())}
+    return {t for t in tokens if t not in _GENERIC and (len(t) > 1 or t.isdigit())}
+
+
+def _first_row(result: Dict[str, Any], key: str) -> list:
+    """First query row for `key`; safe for lists and numpy arrays alike."""
+    value = result.get(key)
+    return value[0] if value is not None and len(value) else []
+
+
 def transform_kb_chunks_to_docs(kb_chunks: List[MedicalChunk]) -> List[Dict]:
-    """
-    Transform native MedicalChunk dataclass objects directly 
-    into the dictionary format expected by the vector store.
-    """
+    """Transform native MedicalChunk dataclass objects into vector store ingestion dicts."""
     docs = []
     for chunk in kb_chunks:
-        # Convert the dataclass instance to Python dictionary
         chunk_dict = asdict(chunk)
-        
+        metadata = dict(chunk_dict['metadata'])
+        if 'raw_text' in chunk_dict:
+            metadata['raw_text'] = chunk_dict['raw_text']
+
         docs.append({
             'id': chunk_dict['chunk_id'],
             'content': chunk_dict['text'],
-            'metadata': chunk_dict['metadata']
+            'metadata': metadata
         })
     return docs
 
 
 class MedicalVectorStore:
-    """
-    Manages the ChromaDB vector store for medical knowledge retrieval.
-    Uses BGE embeddings for high-quality medical semantic search.
-    """
-    
+    """Manages ChromaDB vector store and in-memory BM25 index for true hybrid medical retrieval."""
+
     def __init__(self):
         self.persist_dir = CHROMA_PERSIST_DIR
         self.collection_name = CHROMA_COLLECTION_NAME
         self.embedding_model = EMBEDDING_MODEL
-        
+
         logger.info(f"Initializing Persistent ChromaDB client at: {self.persist_dir}")
         self.client = chromadb.PersistentClient(path=self.persist_dir)
-        
-        # 1. Initialize the base LangChain wrapper
+
         base_embeddings = initialize_embeddings(self.embedding_model)
-        
-        # 2. Intercept and inject your normalize_vectors function directly into the wrapper methods
         self._apply_custom_normalization(base_embeddings)
         self.embeddings = base_embeddings
-        
+
         self.vectorstore = None
-        # Ensure lazy collection initialization fires immediately upon setup
+        self._reset_bm25()
+
         self._init_collection()
+        self._rebuild_bm25_index()
 
     def _apply_custom_normalization(self, embeddings_obj):
-        """
-        Dynamically patches the LangChain embedding object's methods to ensure
-        all vector calculations pass through your custom NumPy normalization algorithm.
-        """
+        """Intercepts and applies custom L2 NumPy vector normalization."""
         original_embed_documents = embeddings_obj.embed_documents
         original_embed_query = embeddings_obj.embed_query
 
         def custom_embed_documents(texts: List[str]) -> List[List[float]]:
             raw_vecs = original_embed_documents(texts)
-            # Apply your working 2D NumPy normalization loop
             norm_vecs = normalize_vectors(np.array(raw_vecs))
             return norm_vecs.tolist()
 
         def custom_embed_query(text: str) -> List[float]:
             raw_vec = original_embed_query(text)
-            # Apply your working 1D NumPy normalization loop
             norm_vec = normalize_vectors(np.array(raw_vec))
             return norm_vec.tolist()
 
-        # Use object.__setattr__ to bypass Pydantic extra-fields validation locking
         object.__setattr__(embeddings_obj, "embed_documents", custom_embed_documents)
         object.__setattr__(embeddings_obj, "embed_query", custom_embed_query)
-       
+
     def _init_collection(self):
-        """Initializes the LangChain Chroma wrapper framework layer."""
+        """Initializes the LangChain Chroma wrapper layer."""
         try:
             self.vectorstore = Chroma(
                 client=self.client,
@@ -110,179 +144,383 @@ class MedicalVectorStore:
             logger.error(f"❌ Failed to initialize collection: {e}")
             raise e
 
-    def add_documents(self, formatted_chunks: List[Dict]) -> bool:
-        """Adds flattened chunk dictionaries directly to ChromaDB."""
+    # ------------------------------------------------------------------
+    # BM25 (lexical) index
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        """Simple alphanumeric tokenizer for BM25 lexical search."""
+        if not text:
+            return []
+        return re.findall(r"\w+", text.lower())
+
+    @staticmethod
+    def _build_lexical_text(content: str, metadata: Dict[str, Any]) -> str:
+        """Chunk content plus key metadata fields, as one lexical search string."""
+        fields = [
+            content,
+            metadata.get("condition", ""),
+            metadata.get("category", ""),
+            metadata.get("section_header", ""),
+            metadata.get("doc_title", ""),
+        ]
+        return " ".join(str(value) for value in fields if value)
+
+    def _reset_bm25(self) -> None:
+        self.bm25: Optional[BM25Okapi] = None
+        self.bm25_ids: List[str] = []
+        self.bm25_tokens: List[Set[str]] = []    # stemmed token set per chunk (overlap checks)
+        self.bm25_subjects: List[Set[str]] = []  # non-generic tokens of condition/title per chunk
+
+    def _rebuild_bm25_index(self) -> None:
+        """Rebuilds the in-memory BM25 index from the persistent Chroma collection."""
+        self._reset_bm25()
+        try:
+            records = self.vectorstore._collection.get(include=["documents", "metadatas"])
+        except Exception as e:
+            logger.warning("Could not rebuild BM25 index (collection may be empty): %s", e)
+            return
+
+        corpus = []
+        for cid, content, meta in zip(
+            records.get("ids") or [], records.get("documents") or [], records.get("metadatas") or []
+        ):
+            meta = meta or {}
+            tokens = self._tokenize(self._build_lexical_text(content or "", meta))
+            corpus.append(tokens)
+            self.bm25_ids.append(cid)
+            self.bm25_tokens.append({_stem(t) for t in tokens})
+            self.bm25_subjects.append(
+                _content_tokens(" ".join(str(meta.get(f, "")) for f in _SUBJECT_FIELDS))
+            )
+
+        if any(corpus):
+            self.bm25 = BM25Okapi(corpus)
+        logger.info("BM25 index rebuilt with %d documents.", len(self.bm25_ids))
+
+    def _bm25_search(
+        self,
+        query: str,
+        top_n: int,
+        allowed_ids: Optional[Set[str]] = None,
+    ) -> List[Tuple[str, float, bool]]:
+        """
+        BM25-ranked (id, score, subject_match) candidates.
+
+        A chunk is returned only if it shares a meaningful (non-generic) query word;
+        if the query has none, any shared word counts. subject_match is True when such
+        a word appears in the chunk's condition/title, which is what lets a lexical hit
+        enter the pool without vector support.
+        """
+        tokens = self._tokenize(query)
+        if self.bm25 is None or not tokens or top_n <= 0:
+            return []
+
+        content = _content_tokens(query)
+        needed = content or {_stem(t) for t in tokens}
+        scores = self.bm25.get_scores(tokens)
+
+        results = []
+        for i in np.argsort(-scores, kind="stable"):
+            i = int(i)
+            cid = self.bm25_ids[i]
+            if not needed & self.bm25_tokens[i]:
+                continue
+            if allowed_ids is not None and cid not in allowed_ids:
+                continue
+            results.append((cid, float(scores[i]), bool(content & self.bm25_subjects[i])))
+            if len(results) >= top_n:
+                break
+        return results
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_filter(
+        where: Optional[Dict[str, Any]],
+        filter: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Accept `where` or `filter` (aliases) and return a Chroma-valid filter.
+        Empty dicts mean "no filter"; multi-key dicts are wrapped in $and.
+        """
+        if where and filter and where != filter:
+            raise ValueError("Pass either `where` or `filter`, not both.")
+        active = where or filter
+        if not active:
+            return None
+        if len(active) > 1 and not any(str(key).startswith("$") for key in active):
+            return {"$and": [{key: value} for key, value in active.items()]}
+        return active
+
+    @staticmethod
+    def _select_mmr_indices(
+        embeddings: np.ndarray,
+        relevance: np.ndarray,
+        k: int,
+        lambda_mult: float,
+    ) -> List[int]:
+        """MMR over candidates: `relevance` (e.g. normalized RRF) vs. embedding-cosine redundancy."""
+        vecs = np.atleast_2d(np.asarray(embeddings, dtype=np.float32))
+        vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+
+        selected: List[int] = []
+        remaining = list(range(len(vecs)))
+        while remaining and len(selected) < k:
+            if selected:
+                redundancy = (vecs[remaining] @ vecs[selected].T).max(axis=1)
+                mmr = lambda_mult * relevance[remaining] - (1 - lambda_mult) * redundancy
+                best = remaining[int(np.argmax(mmr))]
+            else:
+                best = remaining[int(np.argmax(relevance[remaining]))]
+            selected.append(best)
+            remaining.remove(best)
+        return selected
+
+    # ------------------------------------------------------------------
+    # Ingestion
+    # ------------------------------------------------------------------
+    def add_documents(self, formatted_chunks: List[Dict], _refresh_bm25: bool = True) -> bool:
+        """Upserts chunk dicts into ChromaDB (by id) and refreshes the BM25 index."""
         if not formatted_chunks:
             logger.warning("Empty chunk list received.")
             return False
-            
+
+        # Blank chunks only add noise to retrieval, so skip them.
+        usable = [c for c in formatted_chunks if str(c.get('content', '')).strip()]
+        if len(usable) < len(formatted_chunks):
+            logger.warning(f"Skipped {len(formatted_chunks) - len(usable)} blank chunk(s) before insertion.")
+        if not usable:
+            return False
+
         try:
-            texts = [c['content'] for c in formatted_chunks]
-            metadatas = [c['metadata'] for c in formatted_chunks]
-            ids = [c['id'] for c in formatted_chunks]
-            
-            self.vectorstore.add_texts(texts=texts, metadatas=metadatas, ids=ids)
-            logger.info(f"Successfully inserted {len(formatted_chunks)} nodes into Vector DB.")
+            self.vectorstore.add_texts(
+                texts=[c['content'] for c in usable],
+                metadatas=[c['metadata'] for c in usable],
+                ids=[c['id'] for c in usable],
+            )
+            logger.info(f"Successfully inserted {len(usable)} nodes into Vector DB.")
+            if _refresh_bm25:
+                self._rebuild_bm25_index()
             return True
         except Exception as e:
             logger.error(f"❌ Failed inserting chunks: {e}")
             return False
-    
-    def similarity_search(self, query: str, k: int = 3, score_threshold: float = 0.55) -> List[Document]:
+
+    def replace_source(self, source_path: str, formatted_chunks: List[Dict]) -> int:
         """
-        Search for similar documents.
-        
-        Args:
-            query: Search query
-            k: Number of results
-            score_threshold: Minimum similarity score for valid results
+        Upserts one source file's chunks, then deletes ids that source no longer produces.
+        Upserts first, so a failure never leaves a source empty. Returns stale chunks removed.
         """
-        if not query:
+        new_ids = {c['id'] for c in formatted_chunks}
+        if not new_ids:
+            raise ValueError("Cannot replace a source with zero chunks.")
+        if len(new_ids) != len(formatted_chunks):
+            raise ValueError("Duplicate chunk IDs detected in replacement payload.")
+        if any(c['metadata'].get('source_path') != source_path for c in formatted_chunks):
+            raise ValueError(f"All chunks must carry source_path={source_path!r}.")
+
+        try:
+            if not self.add_documents(formatted_chunks, _refresh_bm25=False):
+                raise RuntimeError("Upsert failed; existing chunks left untouched.")
+            existing = self.vectorstore.get(where={"source_path": source_path}, include=[])["ids"]
+            stale = [i for i in existing if i not in new_ids]
+            if stale:
+                self.vectorstore.delete(ids=stale)
+                logger.info("Removed %d stale chunks for source '%s'.", len(stale), source_path)
+        finally:
+            self._rebuild_bm25_index()  # always leave the index consistent with Chroma
+        return len(stale)
+
+    # ------------------------------------------------------------------
+    # Retrieval
+    # ------------------------------------------------------------------
+    def similarity_search(
+        self,
+        query: str,
+        k: int = 3,
+        score_threshold: float = 0.55,
+        where: Optional[Dict[str, Any]] = None,
+        filter: Optional[Dict[str, Any]] = None,
+        raise_on_error: bool = False,
+    ) -> List[Document]:
+        """Vector-only search enforcing a raw distance threshold (lower is closer)."""
+        if not query or not query.strip():
             logger.warning("⚠️ Empty query provided")
             return []
-            
+
+        active_filter = self._resolve_filter(where, filter)
+
         try:
-            # Switch to with_score to get the similarity metrics
-            results_with_scores = self.vectorstore.similarity_search_with_score(query, k=k)
-            
+            search_kwargs = {"query": query, "k": k}
+            if active_filter:
+                search_kwargs["filter"] = active_filter
+
+            results_with_scores = self.vectorstore.similarity_search_with_score(**search_kwargs)
+
             valid_docs = []
             for doc, score in results_with_scores:
-                # Lower score in distance metrics usually means closer/better match
-                # Adjust threshold based on your embedding model's scale
                 logger.info(f"🎯 Chunk match candidate distance score: {score:.4f} for {doc.metadata.get('condition', 'unknown')}")
-                
-                # BGE large with cosine distance usually yields good matches below 0.5-0.6
                 if score <= score_threshold:
+                    doc.metadata["score"] = round(float(score), 4)
                     valid_docs.append(doc)
-                    
+
             logger.info(f"🔍 Validated {len(valid_docs)}/{len(results_with_scores)} chunks above confidence requirements.")
             return valid_docs
-        
+
         except Exception as e:
-            logger.error(f"❌ Search error occurred: {e}")
+            logger.exception(f"❌ Search error occurred: {e}")
+            if raise_on_error:
+                raise RetrievalError(f"Search failed: {e}") from e
             return []
-    
-    def hybrid_search(self, query: str, k: int = 3, score_threshold: float = 0.55,
-        lambda_mult: float = 0.7 ) -> List[Document]:
+
+    def hybrid_search(
+        self,
+        query: str,
+        k: int = 3,
+        score_threshold: float = 0.65,
+        lambda_mult: float = 0.7,
+        where: Optional[Dict[str, Any]] = None,
+        filter: Optional[Dict[str, Any]] = None,
+        raise_on_error: bool = False,
+        rrf_k: int = 60,
+    ) -> List[Document]:
         """
-        Diverse hybrid search combining similarity with Maximal Marginal Relevance (MMR).
-        Safely evaluates Euclidean/Cosine distance scores, dropping bad matches.
+        True hybrid retrieval: BGE vectors + BM25 -> RRF -> RRF-aware MMR.
+
+        Pool admission:
+          - vector candidates must be within `score_threshold` (distance, lower is closer);
+          - BM25 candidates enter only if they are also vector candidates, or their
+            condition/title shares a non-generic word with the query (subject gate).
+        Results carry metadata["score"] (vector distance, when present) and
+        metadata["bm25_score"] (when BM25 matched); a result with no "score" is lexical-only.
         """
-        if not query:
-            logger.warning("⚠️ Empty query for hybrid search")
+        if not query or not query.strip() or k <= 0:
             return []
-            
+
+        active_filter = self._resolve_filter(where, filter)
+
         try:
-            fetch_k = k * 3
-            
-            # 1. Fetch scoring candidates first using similarity_search_with_score
-            candidates_with_score = self.vectorstore.similarity_search_with_score(query, k=fetch_k)
-            
-            # 2. Filter out candidates that fail distance criteria and attach the score into metadata
-            valid_candidates = []
-            score_map = {}  # Map doc content or id to score for lookup after MMR
-            
-            for doc, score in candidates_with_score:
-                clean_score = round(float(score), 4)
-                doc.metadata["score"] = clean_score  # Attach score to document metadata
-                
-                # Store in lookup map using page content as identifier
-                score_map[doc.page_content] = clean_score
-                
-                if score <= score_threshold:
-                    valid_candidates.append(doc)
-            
-            if not valid_candidates:
-                logger.info("ℹ️ Hybrid Search: Zero candidates cleared the score threshold bounds.")
-                return []
-                
-            # 3. Perform MMR diversity extraction manually on the validated subset
-            results = self.vectorstore.max_marginal_relevance_search(
-                query=query,
-                k=min(k, len(valid_candidates)),
-                fetch_k=len(valid_candidates),
-                lambda_mult=lambda_mult
-            )
-            
-            # 4. Preserve score in final MMR results from lookup map
-            for doc in results:
-                if doc.page_content in score_map:
-                    doc.metadata["score"] = score_map[doc.page_content]
-            
-            logger.info(f"🔍 Diverse hybrid search finalized {len(results)} valid chunks.")
-            return results
-            
-        except Exception as e:
-            logger.error(f"❌ Hybrid search error: {e}")
-            return []
-        
-    
-    def get_retriever(self, score_threshold: float = 0.45, k: int = 3):
-        """
-        Generates a calibrated LangChain retriever configured to enforce absolute
-        similarity threshold cutoff bounds to prevent hallucinated context streams.
-        """
-        retriever = self.vectorstore.as_retriever(
-            search_type="similarity_score_threshold",
-            search_kwargs={
-                "k": k,
-                "score_threshold": score_threshold  # Filters weak results at the retriever layer
+            collection = self.vectorstore._collection
+            query_vec = np.asarray(self.embeddings.embed_query(query), dtype=np.float32)
+            fetch_k = max(k * 4, 20)
+
+            # 1. Vector candidates within the distance threshold
+            query_args = {
+                "query_embeddings": [query_vec.tolist()],
+                "n_results": fetch_k,
+                "include": ["documents", "metadatas", "embeddings", "distances"],
             }
-        )
-        logger.info(f"✅ Secure safety-capped retriever spawned (threshold={score_threshold}).")
-        return retriever
-    
-    def delete_collection(self):
-        """Safely delete the entire collection."""
-        try:
-            self.client.delete_collection(self.collection_name)
-            logger.info(f"🗑️ Deleted collection '{self.collection_name}'")
-            self._init_collection()
+            if active_filter:
+                query_args["where"] = active_filter
+            raw = collection.query(**query_args)
+
+            pool: Dict[str, Dict[str, Any]] = {}
+            rows = zip(
+                _first_row(raw, "ids"), _first_row(raw, "documents"), _first_row(raw, "metadatas"),
+                _first_row(raw, "embeddings"), _first_row(raw, "distances"),
+            )
+            for rank, (cid, doc, meta, emb, dist) in enumerate(rows, start=1):
+                if float(dist) <= score_threshold:
+                    pool[cid] = {"content": doc, "metadata": meta or {}, "embedding": emb,
+                                 "distance": float(dist), "vector_rank": rank}
+
+            # 2. BM25 candidates: kept if vector-supported or subject-matched
+            allowed = set(collection.get(where=active_filter, include=[])["ids"]) if active_filter else None
+            bm25_hits: Dict[str, Tuple[int, float]] = {}
+            for rank, (cid, score, subject_match) in enumerate(self._bm25_search(query, fetch_k, allowed), start=1):
+                if cid in pool or subject_match:
+                    bm25_hits[cid] = (rank, score)
+
+            # 3. Fetch content/embeddings for lexical-only candidates (one call)
+            lexical_only = [cid for cid in bm25_hits if cid not in pool]
+            if lexical_only:
+                got = collection.get(ids=lexical_only, include=["documents", "metadatas", "embeddings"])
+                embs = got.get("embeddings")
+                for cid, doc, meta, emb in zip(got["ids"], got["documents"], got["metadatas"],
+                                               embs if embs is not None else []):
+                    pool[cid] = {"content": doc, "metadata": meta or {}, "embedding": emb,
+                                 "distance": None, "vector_rank": None}
+
+            if not pool:
+                logger.info("ℹ️ Hybrid Search: no candidate passed the vector threshold or the subject gate.")
+                return []
+
+            # 4. Reciprocal Rank Fusion
+            for cid, cand in pool.items():
+                rrf = 1.0 / (rrf_k + cand["vector_rank"]) if cand["vector_rank"] else 0.0
+                if cid in bm25_hits:
+                    rank, bm25_score = bm25_hits[cid]
+                    rrf += 1.0 / (rrf_k + rank)
+                    cand["bm25_score"] = round(bm25_score, 4)
+                cand["rrf_score"] = rrf
+            fused = sorted(pool.items(), key=lambda item: item[1]["rrf_score"], reverse=True)
+
+            # 5. RRF-aware MMR
+            rrf_arr = np.asarray([c["rrf_score"] for _, c in fused], dtype=np.float32)
+            spread = rrf_arr.max() - rrf_arr.min()
+            relevance = (rrf_arr - rrf_arr.min()) / spread if spread > 0 else np.ones_like(rrf_arr)
+            picked = self._select_mmr_indices(
+                np.asarray([c["embedding"] for _, c in fused], dtype=np.float32),
+                relevance, min(k, len(fused)), lambda_mult,
+            )
+
+            # 6. Output
+            results = []
+            for idx in picked:
+                cid, cand = fused[idx]
+                metadata = dict(cand["metadata"])
+                metadata["_chunk_id"] = cid
+                metadata["rrf_score"] = round(cand["rrf_score"], 6)
+                if cand["distance"] is not None:
+                    metadata["score"] = round(cand["distance"], 4)
+                if "bm25_score" in cand:
+                    metadata["bm25_score"] = cand["bm25_score"]
+                results.append(Document(page_content=cand["content"], metadata=metadata))
+
+            logger.info(
+                "🔍 Hybrid search returned %d results (%d fused: %d vector, %d lexical-only).",
+                len(results), len(fused), len(fused) - len(lexical_only), len(lexical_only),
+            )
+            return results
+
         except Exception as e:
-            logger.error(f"❌ Error deleting collection: {e}")
-            raise
-    
+            logger.exception(f"❌ Hybrid search error: {e}")
+            if raise_on_error:
+                raise RetrievalError(f"Hybrid search failed: {e}") from e
+            return []
+
+    # Admin
     def get_collection_stats(self) -> Dict:
-            """Returns runtime performance statistics via native client checks."""
-            try:
-                # Ensure lazy collection initialization fires immediately upon setup
-                collection = self.client.get_collection(name=self.collection_name)
-                return {
-                    "name": self.collection_name,
-                    "count": collection.count(),
-                    "metadata": collection.metadata or {},
-                    "embedding_model": self.embedding_model
-                }
-            except Exception as e:
-                logger.error(f"❌ Error getting stats: {e}")
-                return {
-                    "name": self.collection_name,
-                    "count": 0,
-                    "metadata": {},
-                    "embedding_model": self.embedding_model
-                }
-    
-    def clear_all(self):
-        """Clear all documents from the collection."""
+        """Returns runtime statistics via native client checks."""
+        try:
+            collection = self.client.get_collection(name=self.collection_name)
+            return {
+                "name": self.collection_name,
+                "count": collection.count(),
+                "metadata": collection.metadata or {},
+                "embedding_model": self.embedding_model,
+                "bm25_indexed_chunks": len(self.bm25_ids),
+            }
+        except Exception as e:
+            logger.error(f"❌ Error getting stats: {e}")
+            return {
+                "name": self.collection_name,
+                "count": 0,
+                "metadata": {},
+                "embedding_model": self.embedding_model,
+                "bm25_indexed_chunks": 0,
+            }
+
+    def clear_all(self) -> bool:
+        """Clear all documents from the collection and reset the BM25 index."""
         try:
             self.client.delete_collection(self.collection_name)
             self._init_collection()
-            logger.info("🗑️ Cleared all documents from collection")
+            self._reset_bm25()
+            logger.info("🗑️ Cleared all documents and reset BM25 index.")
             return True
         except Exception as e:
             logger.error(f"❌ Error clearing collection: {e}")
             return False
-
-
-if __name__ == "__main__":
-    try:
-        logger.info("🧪 Testing MedicalVectorStore...")
-        vs = MedicalVectorStore()
-        stats = vs.get_collection_stats()
-        logger.info(f"📊 Collection stats: {stats}")
-        
-        results = vs.similarity_search("hypertension treatment guidelines", k=3)
-        logger.info(f"🔍 Test search returned {len(results)} results")
-        
-    except Exception as e:
-        logger.error(f"❌ Test failed: {e}")

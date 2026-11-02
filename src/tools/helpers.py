@@ -1,9 +1,20 @@
+# src/tools/helpers.py
+
 import re
-from typing import Dict, Any
-from config.settings import *
+from dataclasses import dataclass
+from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 
-# Updated normalize_query in src/tools/helpers.py
+from config.settings import (
+    STRUCTURAL_PHRASES,
+    QUERY_FILLERS,
+    TOKEN_REGEX,
+    ALLERGY_KEYWORDS,
+    NUTRITION_KEYWORDS,
+    STOPWORDS,
+    _SCAFFOLD_WORDS,
+)
+
 
 def normalize_query(query: str) -> str:
     """Applies strict high-performance regex sequence normalization patterns."""
@@ -33,14 +44,14 @@ def normalize_query(query: str) -> str:
 
 def detect_search_domain(query: str) -> str:
     """Word-safe search intent classifier executing via exact token boundaries."""
-    # Tokenize input clean query strictly around alphanumeric boundaries
     tokens = set(TOKEN_REGEX.findall(query.lower()))
-    
+
     if tokens & ALLERGY_KEYWORDS:
         return "clinical"
     if tokens & NUTRITION_KEYWORDS:
         return "nutrition"
     return "clinical"
+
 
 def build_metadata(source, url, condition, section, trust_score, risk, category) -> Dict[str, Any]:
     """Uniform structural telemetry metadata dictionary factory pipeline."""
@@ -54,5 +65,278 @@ def build_metadata(source, url, condition, section, trust_score, risk, category)
         "trust_score": trust_score,
         "content_type": "web_scraped",
         "cached_from_web": True,
-        "retrieved_at": datetime.now(timezone.utc).isoformat()
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# =======================================================================
+# SHARED QUERY INTENT RESOLVER & TEMPLATES
+# =======================================================================
+
+_INTENT_PATTERNS = [
+    ("treatment",  r"\b(?:treat\w*|cure[sd]?|curing|manag(?:e|ing|ement)|remed(?:y|ies)|relie(?:f|ve|ving)|medications?|medicines?|ointments?|creams?|options?)\b"),
+    ("causes",     r"\b(?:caus(?:e|es|ed|ing)|trigger\w*|reasons?|why|what (?:could|might|may) be|what(?:'s| is) (?:this|that|it|wrong))\b"),
+    ("symptoms",   r"\b(?:symptoms?|signs?)\b"),
+    ("prevention", r"\b(?:prevent\w*|avoid\w*)\b"),
+    ("urgency",    r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)|what (?:should i do|to do)|what do i do)\b"),
+]
+_INTENT_REGEX = {name: re.compile(pat) for name, pat in _INTENT_PATTERNS}
+
+_INTENT_LABELS = {
+    "causes": "possible causes",
+    "symptoms": "symptoms",
+    "treatment": "treatment",
+    "prevention": "prevention",
+    "urgency": "when to see a doctor",
+}
+
+_WEB_TEMPLATES = {
+    "causes":     "possible causes of {subject}{loc}",
+    "symptoms":   "{subject}{loc} symptoms",
+    "treatment":  "{subject}{loc} treatment",
+    "prevention": "{subject}{loc} prevention",
+    "urgency":    "{subject}{loc} when to see a doctor",
+}
+
+_WEB_PAIR_TEMPLATES = {
+    frozenset({"causes", "symptoms"}):        "{subject}{loc} possible causes and symptoms",
+    frozenset({"treatment", "causes"}):       "{subject}{loc} causes and treatment",
+    frozenset({"treatment", "symptoms"}):     "{subject}{loc} symptoms and treatment",
+    frozenset({"causes", "urgency"}):         "{subject}{loc} possible causes and when to see a doctor",
+    frozenset({"symptoms", "prevention"}):    "{subject}{loc} symptoms and prevention",
+    frozenset({"treatment", "prevention"}):   "{subject}{loc} treatment and prevention",
+}
+
+_STANDALONE_WEB_TEMPLATES = {
+    "symptoms":   "{topic} symptoms",
+    "causes":     "causes of {topic}",
+    "treatment":  "treatment for {topic}",
+    "prevention": "how to prevent {topic}",
+    "urgency":    "{topic} when to seek medical care",
+}
+
+_LOCAL_INTENT_KEYWORD = {
+    "treatment":  "treatment",
+    "causes":     "causes",
+    "symptoms":   "symptoms",
+    "prevention": "prevention",
+    "urgency":    "when to seek medical care",
+}
+
+_BODY_PARTS = (
+    "forearm|arm|elbow|wrist|hand|finger|thumb|shoulder|neck|scalp|face|cheek|forehead|"
+    "eyelid|lip|chest|back|abdomen|stomach|groin|thigh|knee|shin|calf|leg|ankle|foot|toe|"
+    "heel|armpit|buttock|nail"
+)
+_SIDE_MODIFIERS = {"left", "right", "upper", "lower", "inner", "outer", "middle"}
+
+_LOCATION_MODIFIERS = "|".join(_SIDE_MODIFIERS)
+
+_LOCATION_RE = re.compile(
+    rf"\b(?P<mods>(?:(?:{_LOCATION_MODIFIERS})\s+){{0,2}})(?P<part>{_BODY_PARTS})s?\b"
+)
+
+_LOCATIVE_CUE_RE = re.compile(
+    r"\b(?:on|in|around|near|at|over|along|under|of)\s+(?:(?:my|the|his|her|their)\s+)?$"
+)
+_POSSESSIVE_CUE_RE = re.compile(r"\b(?:my|his|her|their)\s+$")
+
+_MAX_OPTIONAL_WORDS = 6
+
+
+@dataclass(frozen=True)
+class QueryIntent:
+    """Resolved retrieval intent. Built once, consumed by local and web query builders."""
+    user_query: str                  # original, untouched
+    subject: Optional[str]           # clinical_subject from state
+    intents: Tuple[str, ...]         # up to two, in priority order
+    location: Optional[str]          # explicit, relevant, not already in subject
+    clean_query: str                 # normalize_query(user_query)
+
+
+def _tokens(text: str) -> set:
+    return set(re.findall(r"[a-z]+", text.lower()))
+
+
+def _scaffold_tokens(text: str) -> list:
+    """Strips smart quotes/apostrophes and filters out conversational scaffold words."""
+    text = re.sub(r"[\u2018\u2019']", "", text.lower())
+    return [t for t in re.findall(r"[\w-]+", text) if t not in _SCAFFOLD_WORDS]
+
+
+def _is_relational(query: str) -> bool:
+    """
+    Detects if content words exist on both outer sides of intent match(es).
+    Example: 'Can stress cause hair loss?' -> 'stress' before 'cause', 'hair loss' after.
+    """
+    q = re.sub(r"[\u2018\u2019']", "'", query.lower())
+    for rx in _INTENT_REGEX.values():
+        q = rx.sub("|", q)
+    segs = q.split("|")
+    return len(segs) > 1 and bool(_scaffold_tokens(segs[0])) and bool(_scaffold_tokens(segs[-1]))
+
+
+def _extract_intents(query_lower: str, limit: int = 2) -> Tuple[str, ...]:
+    return tuple(n for n, rx in _INTENT_REGEX.items() if rx.search(query_lower))[:limit]
+
+
+def _extract_location(query_lower: str) -> Optional[str]:
+    best, best_key = None, None
+    for i, m in enumerate(_LOCATION_RE.finditer(query_lower)):
+        before = query_lower[:m.start()]
+        locative = bool(_LOCATIVE_CUE_RE.search(before))
+        possessive = bool(_POSSESSIVE_CUE_RE.search(before))
+        if not (locative or possessive):
+            continue
+        mods = m.group("mods").split()
+        key = (locative, len(mods), -i)
+        if best_key is None or key > best_key:
+            best_key, best = key, " ".join(mods + [m.group("part")])
+    return best
+
+
+def _location_redundant(location: str, subject: str) -> bool:
+    if not subject or not location:
+        return False
+    subject_tokens = _tokens(subject)
+    loc_tokens = set(location.split())
+
+    if loc_tokens.issubset(subject_tokens):
+        return True
+
+    body_part = location.split()[-1]
+    if body_part in subject_tokens:
+        side_mods = loc_tokens & _SIDE_MODIFIERS
+        if not side_mods or side_mods.issubset(subject_tokens):
+            return True
+
+    return False
+
+
+def format_subject_location(subject: str, location: Optional[str]) -> str:
+    if not subject:
+        return location or ""
+    if not location:
+        return subject
+
+    subject_tokens = _tokens(subject)
+    loc_tokens = location.split()
+    body_part = loc_tokens[-1]
+
+    if body_part in subject_tokens:
+        side_mods = [w for w in loc_tokens[:-1] if w in _SIDE_MODIFIERS and w not in subject_tokens]
+        if side_mods:
+            mod_str = " ".join(side_mods)
+            pattern = re.compile(rf"\b{re.escape(body_part)}\b", re.IGNORECASE)
+            return pattern.sub(f"{mod_str} {body_part}", subject)
+        return subject
+
+    return f"{subject} on {location}"
+
+
+def resolve_query_intent(user_query: str, clinical_subject: Optional[str] = None) -> QueryIntent:
+    """
+    Shared resolver reading RAW user_query before stop word removal.
+    Normalizes smart quotes (e.g. ’ -> ') so mobile input matches intent patterns.
+    """
+    user_query = (user_query or "").strip()
+    subject = (clinical_subject or "").strip() or None
+    q = user_query.lower().replace("\u2019", "'").replace("\u2018", "'")
+
+    location = _extract_location(q)
+    if location and subject and _location_redundant(location, subject):
+        location = None
+
+    return QueryIntent(
+        user_query=user_query,
+        subject=subject,
+        intents=_extract_intents(q),
+        location=location,
+        clean_query=normalize_query(user_query),
+    )
+
+
+def _extract_standalone_topic(intent: QueryIntent) -> Optional[str]:
+    """Isolates the core topic token from a standalone query by stripping intent keywords and scaffold words."""
+    q = re.sub(r"[\u2018\u2019']", "'", intent.user_query.lower())
+    for rx in _INTENT_REGEX.values():
+        q = rx.sub(" ", q)
+    return " ".join(_scaffold_tokens(q)) or None
+
+
+def build_standalone_web_query(intent: QueryIntent) -> str:
+    """
+    Generates a web query when clinical_subject is None.
+    Returns "" if there is no topic to anchor on (e.g. 'What are the treatment options?').
+    """
+    topic = _extract_standalone_topic(intent)
+    if not topic:
+        return ""
+
+    if not intent.intents:
+        return topic
+
+    # Relational guard: if content words exist on both sides of intent words, preserve original order
+    if _is_relational(intent.user_query):
+        return " ".join(_scaffold_tokens(intent.user_query))
+
+    if len(intent.intents) == 2:
+        return f"{topic} " + " and ".join(_INTENT_LABELS[n] for n in intent.intents)
+
+    return _STANDALONE_WEB_TEMPLATES[intent.intents[0]].format(topic=topic)
+
+
+def build_local_query(intent: QueryIntent) -> str:
+    """Local hybrid-search query builder preserving full sentence structure for BGE vector similarity (d <= 0.55)."""
+    if intent.subject and not re.search(
+        rf"\b{re.escape(intent.subject)}\b", intent.user_query, flags=re.IGNORECASE
+    ):
+        raw = f"{intent.subject} {intent.user_query}"
+    else:
+        raw = intent.user_query
+
+    query = normalize_query(raw)
+    for name in intent.intents:
+        if not _INTENT_REGEX[name].search(query):
+            query = f"{query} {_LOCAL_INTENT_KEYWORD[name]}".strip()
+    return query
+
+
+def build_web_query(intent: QueryIntent) -> str:
+    """Web search query builder producing clean 'Topic + Intent' strings for search engines."""
+    if not intent.subject:
+        return build_standalone_web_query(intent)
+
+    subj_loc = format_subject_location(intent.subject, intent.location)
+
+    # Filter no-intent extra words using _SCAFFOLD_WORDS instead of STOPWORDS
+    if not intent.intents:
+        subj_loc_tokens = _tokens(subj_loc)
+        extra = [
+            w for w in intent.clean_query.split()
+            if w.lower() not in subj_loc_tokens and w.lower() not in _SCAFFOLD_WORDS
+        ]
+        extra = extra[:_MAX_OPTIONAL_WORDS]
+        if extra:
+            return f"{subj_loc} {' '.join(extra)}".strip()
+        return subj_loc
+
+    pair = (
+        _WEB_PAIR_TEMPLATES.get(frozenset(intent.intents))
+        if len(intent.intents) == 2
+        else None
+    )
+    if pair:
+        return pair.format(subject=subj_loc, loc="")
+
+    if len(intent.intents) == 1 and intent.intents[0] in _WEB_TEMPLATES:
+        return _WEB_TEMPLATES[intent.intents[0]].format(subject=subj_loc, loc="")
+
+    labels = " and ".join(_INTENT_LABELS[name] for name in intent.intents)
+    return f"{subj_loc} {labels}"
+
+
+def resolve_search_domain(intent: QueryIntent) -> str:
+    """Routes domain intent from subject + clean user query."""
+    probe = " ".join(x for x in (intent.subject, intent.clean_query) if x)
+    return detect_search_domain(probe)

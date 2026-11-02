@@ -17,6 +17,7 @@ langsmith==0.8.5
 chromadb==1.5.9
 sentence-transformers==5.5.1
 huggingface_hub==1.16.1
+rank_bm25==0.2.2
 
 # Local Ollama LLM & Image Processing
 ollama==0.6.2
