@@ -28,7 +28,8 @@ class AgentState(TypedDict):
     risk_level: str                         # Evaluation from classifier: low, medium, high, emergency
     risk_metadata: Dict[str, Any]           # Specific triage metrics (triggers, score, emergency protocol)
     is_safe: bool                           # Safety guardrail check flag
-    intent: str                             # Classified intent from dialogue manager
+    intent: str                             # Classified intent string from dialogue manager
+    query_intent: Optional[Any]             # Structured QueryIntent object generated during RAG query construction
     top_retrieval_distance: float          # Best match distance score from vector search
     
     # 4. Contextual Data Pipelines
@@ -46,8 +47,10 @@ class AgentState(TypedDict):
     vector_search_latency_ms: float   # Hybrid search duration
     generation_latency_ms: float      # Ollama /api/chat execution time
     total_graph_latency_ms: float     # Total end-to-end graph execution time
+    generation_success: bool          # Flag indicating whether LLM generation completed successfully
+    generation_error: Optional[str]   # Error message string if LLM generation failed
     
-    # Stage 1 Multimodal Subject Extraction Fields
+    # 7. Stage 1 Multimodal Subject Extraction Fields
     tentative_subject: Optional[str]
     subject_confidence: Optional[str]
     visual_extraction_latency_ms: Optional[float]

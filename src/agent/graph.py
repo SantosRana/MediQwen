@@ -7,8 +7,8 @@ and visual-first risk classification.
 
 import logging
 from langgraph.graph import StateGraph, START, END
-from src.agent.state import AgentState
-from src.agent.nodes import (
+from agent.state import AgentState
+from agent.nodes import (
     run_dialogue_manager, 
     run_risk_classification, 
     run_multimodal_processing, 

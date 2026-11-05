@@ -9,22 +9,19 @@ import re
 import time
 from urllib.parse import urlparse
 import hashlib
-from PIL import Image
-import base64
-import io
+
 
 # Framework Imports
-from src.agent.skills_loader import load_skill
-from src.agent.state import AgentState
-from src.safety.risk_classifier import RiskClassifier
-from src.safety.guardrails import Guardrails
-from src.safety.scope_classifier import BGEScopeClassifier, classify_scope_with_gate
-from src.rag.vector_store import MedicalVectorStore
-from src.tools.web_scraper import MedicalWebScraper
+from agent.skills_loader import load_skill
+from agent.state import AgentState
+from safety.risk_classifier import RiskClassifier
+from safety.guardrails import Guardrails
+from safety.scope_classifier import BGEScopeClassifier, classify_scope_with_gate
+from rag.vector_store import MedicalVectorStore
+from tools.web_scraper import MedicalWebScraper
 from config.settings import *
-from src.tools.helpers import normalize_query, detect_search_domain, build_metadata
-from src.tools.system_prompt import SYSTEM_BEHAVIORAL_SPEC
-from src.preprocessing.image_processor import MedicalImageProcessor
+from tools.helpers import *
+from preprocessing.image_processor import MedicalImageProcessor
 
 # Configure logging
 logger = logging.getLogger("medigemma_nodes")
@@ -53,15 +50,17 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
 
     user_query = state.get("user_query", "").strip()
     
-    # 1. Robust image presence detection across both raw path and pre-processed payload
+    # 1. Image presence detection for current turn
     image_path = state.get("image_path")
-    processed_image_payload = state.get("processed_image_payload")
-    has_image = bool(image_path or processed_image_payload)
+    incoming_payload = state.get("processed_image_payload")
+    
+    # Require an explicit image_path for a new image turn; clear stale payloads on text-only turns
+    has_image = bool(image_path) or (bool(incoming_payload) and state.get("dialog_state") == "multimodal_triage")
+    processed_image_payload = incoming_payload if has_image else None
 
     previous_state = str(state.get("dialog_state", "chat")).lower().strip()
     existing_subject = state.get("clinical_subject")
     
-    # Read incoming follow-up pending flag from previous graph state
     followup_pending_in = state.get("followup_pending", False)
     trace = state.get("routing_trace", []) or []
     query_lower = user_query.lower().strip()
@@ -85,20 +84,27 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "requires_retrieval": False,
             "clinical_subject": existing_subject,
             "followup_pending": followup_pending_in,
+            "is_affirmation_response": False,
             "agent_response": output_text,
+            "query_intent": None,
             "process_image": False,
+            "processed_image_payload": None,
             "routing_trace": trace + ["dialogue_mgr -> blocked_refusal"],
         }
+
+    # =============================================================
+    # STEP 1.2 — SINGLE-SOURCE INTENT RESOLUTION
+    # =============================================================
+    query_intent = resolve_query_intent(
+        user_query=user_query,
+        clinical_subject=existing_subject,
+    )
+    has_clinical_intent = bool(query_intent.intents)
 
     # =============================================================
     # STEP 1.5 — MULTIMODAL EVENT & CONTEXT BOUNDARY EVALUATION
     # =============================================================
     if has_image:
-        has_clinical_intent = any(
-            phrase in query_lower for phrase in CLINICAL_INFORMATION_INTENTS
-        )
-        
-        # Build dynamic subject continuation matcher using imported CONTINUATION_PATTERNS
         is_explicit_continuation = False
         if existing_subject:
             dynamic_continuation_patterns = CONTINUATION_PATTERNS + [
@@ -130,10 +136,12 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "requires_retrieval": has_clinical_intent,
             "clinical_subject": active_subject,
             "followup_pending": True,
+            "is_affirmation_response": False,
             "agent_response": "",
             "user_query": user_query,
             "image_path": image_path,
             "processed_image_payload": processed_image_payload,
+            "query_intent": query_intent,
             "process_image": True,
             "routing_trace": trace + [
                 f"dialogue_mgr: scope=MULTIMODAL | state=multimodal_triage | retrieval={has_clinical_intent} | subject={active_subject}"
@@ -143,7 +151,6 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     # =============================================================
     # STEP 2 — SCOPE / TAXONOMY CLASSIFICATION
     # =============================================================
-    # Text queries go through BGE Scope Classifier -> Margin Gate -> Context Resolver
     scope_result = classify_scope_with_gate(
         scope_classifier,
         user_query,
@@ -157,41 +164,22 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     # STEP 3 — CLINICAL SUBJECT MEMORY / EXTRACTION
     # =============================================================
     clinical_subject = existing_subject
-    logger.info(
-        "📥 Incoming clinical_subject from state: '%s'",
-        existing_subject,
-    )
 
-    # -------------------------------------------------------------
-    # Explicit topic transition
-    # -------------------------------------------------------------
-    # A new nutrition query starts a nutrition context rather than
-    # inheriting a stale medical condition from the previous turn.
     if scope == "NUTRITION":
         clinical_subject = None
         logger.info("🥗 Nutrition scope detected. Detaching previous clinical_subject context.")
 
-    # -------------------------------------------------------------
-    # Medical subject extraction & context preservation
-    # -------------------------------------------------------------
     elif scope == "MEDICAL":
-
-        # 1. Configured medical vocabulary (exact/high-confidence patterns)
         matched_new_subject = None
         for pattern in MEDICAL_SUBJECT_PATTERNS:
             match = re.search(pattern, query_lower)
             if match:
                 matched_new_subject = match.group(1).strip()
-                logger.info(
-                    "🎯 Clinical subject matched from configured pattern: '%s'",
-                    matched_new_subject,
-                )
+                logger.info("🎯 Clinical subject matched from configured pattern: '%s'", matched_new_subject)
                 break
 
         if matched_new_subject:
             clinical_subject = matched_new_subject
-
-        # 2. Dynamic intent-based extraction when no static pattern matched
         elif not clinical_subject:
             for pattern in DYNAMIC_SUBJECT_PATTERNS:
                 match = re.search(pattern, query_lower)
@@ -204,22 +192,24 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
                         flags=re.IGNORECASE,
                     ).strip()
 
-                    if clean_subject:
+                    if clean_subject and not is_usable_subject(clean_subject):
+                        logger.info("🚫 Dynamic subject rejected (not a usable topic): '%s'", clean_subject)
+                    elif clean_subject:
                         clinical_subject = clean_subject
-                        logger.info(
-                            "🎯 Clinical subject extracted via dynamic fallback: '%s'",
-                            clinical_subject,
-                        )
+                        logger.info("🎯 Clinical subject extracted via dynamic fallback: '%s'", clinical_subject)
                         break
-        else:
-            logger.info("🔄 Preserving existing clinical_subject for follow-up query: '%s'", clinical_subject)
-            
+
+    # Re-sync query_intent if the subject changed during Step 3
+    if clinical_subject != existing_subject:
+        query_intent = resolve_query_intent(
+            user_query=user_query,
+            clinical_subject=clinical_subject,
+        )
+
     # =============================================================
     # STEP 4 — RETRIEVAL INTENT
     # =============================================================
-    has_retrieval_intent = any(
-        phrase in query_lower for phrase in CLINICAL_INFORMATION_INTENTS
-    )
+    has_retrieval_intent = has_clinical_intent
 
     # =============================================================
     # STEP 5 — FSM ROUTING & STATE DETERMINATION
@@ -229,7 +219,6 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     is_affirmation_response = False
     agent_response = ""
 
-    # 1. OUT_OF_SCOPE always wins and blocks immediately
     if scope == "OUT_OF_SCOPE":
         current_state = "blocked"
         agent_response = (
@@ -238,7 +227,6 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "and nutrition-related questions."
         )
 
-    # 2. Image follow-up affirmation menu response
     elif followup_pending_in and query_lower in AFFIRMATION_EXPRESSIONS:
         current_state = "clinical"
         followup_pending_out = False
@@ -252,19 +240,15 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "• **Warning signs that need urgent attention**"
         )
 
-    # 3. Medical / Nutrition Scope
     elif scope in {"MEDICAL", "NUTRITION"}:
         current_state = "clinical"
 
-    # 4. Explicit retrieval intent
     elif has_retrieval_intent:
         current_state = "clinical"
 
-    # 5. Continue existing clinical conversation
     elif previous_state == "clinical" and existing_subject:
         current_state = "clinical"
 
-    # 6. Default casual conversation
     else:
         current_state = "chat"
 
@@ -298,22 +282,15 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         "requires_retrieval": requires_retrieval,
         "clinical_subject": clinical_subject,
         "followup_pending": followup_pending_out,
+        "is_affirmation_response": is_affirmation_response,  # Preserved for run_qwen_generation
         "agent_response": agent_response,
         "user_query": user_query,
         "image_path": None,
+        "processed_image_payload": None,  # Reset image payload for text-only turns
+        "query_intent": query_intent if requires_retrieval else None,
         "process_image": False,
         "routing_trace": trace + [
-            f"dialogue_mgr: "
-            f"scope={scope} (source={scope_source}"
-            + (
-                f", score={scope_debug.get('best_score')}, "
-                f"margin={scope_debug.get('margin')}"
-                if scope_debug else ""
-            )
-            + ") | "
-            f"state={current_state} | "
-            f"retrieval={requires_retrieval} | "
-            f"subject={clinical_subject}"
+            f"dialogue_mgr: scope={scope} (source={scope_source}) | state={current_state} | retrieval={requires_retrieval} | subject={clinical_subject}"
         ],
     }
     

@@ -3,9 +3,9 @@ Medical knowledge-base builder for MediQwen.
 
 Parses Markdown with flat front matter, creates reproducible source-aware
 chunk IDs, injects parent document context into chunk bodies, enforces
-min/max chunk character bounds with clinical keyword preservation, replaces
-previously parsed chunks for the same source, and validates metadata before
-ChromaDB ingestion.
+strict character bounds with prefix accounting, handles trailing character-bounded
+overlap, retains all non-empty content chunks, replaces previously parsed chunks 
+for the same source, and validates metadata before ChromaDB ingestion.
 """
 
 import hashlib
@@ -35,12 +35,6 @@ class MedicalKnowledgeBaseBuilder:
         r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", re.MULTILINE
     )
 
-    # Key terms that force preservation of short chunks (< min_chunk_chars)
-    CLINICAL_CRITICAL_KEYWORDS = {
-        "warning", "contraindication", "emergency", "black box", 
-        "do not", "caution", "fatal", "urgent", "seek care", "call 911"
-    }
-
     def __init__(
         self,
         root_dir: Optional[Path] = None,
@@ -48,6 +42,20 @@ class MedicalKnowledgeBaseBuilder:
         max_chunk_chars: int = 1800,
         chunk_overlap: int = 150,
     ) -> None:
+        # Constructor Validation
+        if min_chunk_chars <= 0:
+            raise ValueError(f"min_chunk_chars must be positive, got {min_chunk_chars}")
+        if max_chunk_chars <= min_chunk_chars:
+            raise ValueError(
+                f"max_chunk_chars ({max_chunk_chars}) must be greater than min_chunk_chars ({min_chunk_chars})"
+            )
+        if chunk_overlap < 0:
+            raise ValueError(f"chunk_overlap must be non-negative, got {chunk_overlap}")
+        if chunk_overlap >= max_chunk_chars:
+            raise ValueError(
+                f"chunk_overlap ({chunk_overlap}) must be smaller than max_chunk_chars ({max_chunk_chars})"
+            )
+
         self.root_dir = Path(root_dir).resolve() if root_dir else None
         self.min_chunk_chars = min_chunk_chars
         self.max_chunk_chars = max_chunk_chars
@@ -105,11 +113,9 @@ class MedicalKnowledgeBaseBuilder:
         metadata: Dict[str, Any] = {}
         for line_number, line in enumerate(match.group(1).splitlines(), start=2):
             stripped = line.strip()
-            # Ignore empty lines and YAML comments.
             if not stripped or stripped.startswith("#"):
                 continue
 
-            # Code fences are invalid inside flat front matter.
             if stripped.startswith("```"):
                 raise ValueError(
                     f"Unexpected code fence in front matter "
@@ -141,9 +147,12 @@ class MedicalKnowledgeBaseBuilder:
     def _slug(value: str) -> str:
         return re.sub(r"\s+", " ", value.strip().lower())
 
-    def _make_chunk_id(self, source_key: str, section_path: str, occurrence: int) -> str:
-        """Create stable IDs; source paths and duplicate-heading occurrences disambiguate."""
-        seed = f"{source_key}::{self._slug(section_path)}::{occurrence}".casefold()
+    def _make_chunk_id(self, source_key: str, section_path: str, occurrence: int, part: int = 0) -> str:
+        """Create stable IDs; source paths, occurrences, and sub-parts disambiguate."""
+        seed = f"{source_key}::{self._slug(section_path)}::{occurrence}"
+        if part:
+            seed += f"::part{part}"
+        seed = seed.casefold()
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
         return f"chunk_{digest}"
 
@@ -162,48 +171,103 @@ class MedicalKnowledgeBaseBuilder:
             f"Metadata field {key!r} has unsupported type {type(value).__name__}; use a scalar value."
         )
 
-    def _is_clinically_important_short_text(self, text: str) -> bool:
-        """Preserves short chunks if they contain vital medical warnings/contraindications."""
-        text_lower = text.lower()
-        return any(kw in text_lower for kw in self.CLINICAL_CRITICAL_KEYWORDS)
+    def _get_trailing_overlap(self, text: str) -> str:
+        """Extract up to chunk_overlap trailing characters at a word boundary."""
+        if not text or self.chunk_overlap <= 0:
+            return ""
+        if len(text) <= self.chunk_overlap:
+            return text
 
-    def _recursive_split_text(self, text: str) -> List[str]:
-        """Recursively splits oversized text using double-newlines, single-newlines, or sentence boundaries."""
-        if len(text) <= self.max_chunk_chars:
+        candidate = text[-self.chunk_overlap:]
+        # Find first whitespace to avoid cutting mid-word
+        space_idx = candidate.find(" ")
+        if space_idx != -1 and space_idx < len(candidate) - 1:
+            return candidate[space_idx + 1:]
+        return candidate
+
+    def _split_text_bounded(self, text: str, max_limit: int) -> List[str]:
+        """
+        Splits text with fallback layers (double-newline -> single-newline -> 
+        sentences -> word boundaries -> character force-split) ensuring no 
+        sub-chunk ever exceeds max_limit, even with overlap.
+        """
+        if max_limit <= 0:
+            raise ValueError(f"max_limit must be greater than 0, got {max_limit}")
+
+        if len(text) <= max_limit:
             return [text]
 
-        # First pass: split on double paragraph breaks
-        splits = text.split("\n\n")
-        if len(splits) == 1:
-            # Second pass: split on single line breaks
-            splits = text.split("\n")
-            if len(splits) == 1:
-                # Third pass: split on sentence boundaries
-                splits = re.split(r"(?<=[.!?])\s+", text)
+        # Pass 1: split on double paragraph breaks
+        segments = text.split("\n\n")
+        
+        # Pass 2: split single newlines if double newlines didn't break it down
+        if len(segments) == 1:
+            segments = text.split("\n")
+            
+        # Pass 3: split on sentence boundaries
+        if len(segments) == 1:
+            segments = re.split(r"(?<=[.!?])\s+", text)
 
-        subchunks: List[str] = []
-        current_chunk: List[str] = []
-        current_len = 0
-
-        for segment in splits:
-            seg_len = len(segment)
-            if current_len + seg_len > self.max_chunk_chars and current_chunk:
-                subchunks.append("\n\n".join(current_chunk))
-                # Preserve overlap
-                if len(current_chunk[-1]) < self.chunk_overlap:
-                    current_chunk = [current_chunk[-1], segment]
-                    current_len = len(current_chunk[0]) + seg_len
-                else:
-                    current_chunk = [segment]
-                    current_len = seg_len
+        # Pass 4: word-boundary + character force-split for segments exceeding max_limit
+        refined_segments: List[str] = []
+        for seg in segments:
+            if len(seg) <= max_limit:
+                refined_segments.append(seg)
             else:
-                current_chunk.append(segment)
-                current_len += seg_len + 2
+                words = seg.split(" ")
+                curr_words: List[str] = []
+                curr_len = 0
+                for w in words:
+                    # Handle individual words longer than max_limit
+                    if len(w) > max_limit:
+                        if curr_words:
+                            refined_segments.append(" ".join(curr_words))
+                            curr_words = []
+                            curr_len = 0
+                        # Hard-slice long word into chunks of max_limit
+                        for i in range(0, len(w), max_limit):
+                            refined_segments.append(w[i : i + max_limit])
+                        continue
 
-        if current_chunk:
-            subchunks.append("\n\n".join(current_chunk))
+                    w_len = len(w) + (1 if curr_words else 0)
+                    if curr_len + w_len > max_limit and curr_words:
+                        refined_segments.append(" ".join(curr_words))
+                        curr_words = [w]
+                        curr_len = len(w)
+                    else:
+                        curr_words.append(w)
+                        curr_len += w_len
 
-        return subchunks
+                if curr_words:
+                    refined_segments.append(" ".join(curr_words))
+
+        # Assemble segments into chunk payloads up to max_limit with hard overlap bounds
+        chunks: List[str] = []
+        current_str = ""
+
+        for seg in refined_segments:
+            seg = seg.strip()
+            if not seg:
+                continue
+
+            if not current_str:
+                current_str = seg
+            elif len(current_str) + 2 + len(seg) <= max_limit:
+                current_str += "\n\n" + seg
+            else:
+                chunks.append(current_str)
+                overlap = self._get_trailing_overlap(current_str)
+                
+                # Verify overlap + seg fits strictly within max_limit; drop overlap if it causes overflow
+                if overlap and (len(overlap) + 2 + len(seg) <= max_limit):
+                    current_str = overlap + "\n\n" + seg
+                else:
+                    current_str = seg
+
+        if current_str:
+            chunks.append(current_str)
+
+        return chunks
 
     def _build_chunks(self, path: Path, content: str) -> Tuple[str, List[MedicalChunk]]:
         """Parse file text into context-injected, length-bounded chunks."""
@@ -238,19 +302,28 @@ class MedicalKnowledgeBaseBuilder:
             occurrence_key = self._slug(section_header)
             heading_occurrences[occurrence_key] = heading_occurrences.get(occurrence_key, 0) + 1
 
-            # CONTEXT INJECTION: Prepend document title and section header into chunk text for embedding
+            # CONTEXT INJECTION: Prepend document title and section header into chunk text
             context_prefix = f"### Document: {document_title}\n### Section: {section_header}\n\n"
-            context_injected_text = f"{context_prefix}{raw_section_text}"
+            
+            # C. PREFIX ACCOUNTING: Subtract prefix length from max_chunk_chars for body splitting
+            body_limit = self.max_chunk_chars - len(context_prefix)
+            if body_limit <= 0:
+                raise ValueError(
+                    f"Context prefix ({len(context_prefix)} chars) exceeds or equals "
+                    f"max_chunk_chars ({self.max_chunk_chars}). Increase max_chunk_chars."
+                )
 
-            # Recursive split on oversized sections
-            sub_texts = self._recursive_split_text(context_injected_text)
+            # A & B. Split raw body with hard bounds and word-boundary overlaps
+            sub_texts = self._split_text_bounded(raw_section_text, body_limit)
 
-            for sub_idx, subtext in enumerate(sub_texts):
-                raw_body = subtext.replace(context_prefix, "").strip()
-
-                # Min size filter guard: discard short chunks UNLESS clinically critical
-                if len(raw_body) < self.min_chunk_chars and not self._is_clinically_important_short_text(raw_body):
+            for sub_idx, raw_piece in enumerate(sub_texts):
+                raw_body = raw_piece.strip()
+                
+                # 3. SHORT CONTENT RETENTION: Preserve all non-empty chunks
+                if not raw_body:
                     continue
+
+                subtext = f"{context_prefix}{raw_body}"
 
                 chunk_metadata = dict(file_metadata)
                 chunk_metadata["section_header"] = section_header
@@ -266,7 +339,8 @@ class MedicalKnowledgeBaseBuilder:
                 chunk_id = self._make_chunk_id(
                     source_key,
                     f"{document_title} > {section_header}",
-                    heading_occurrences[occurrence_key] + sub_idx,
+                    heading_occurrences[occurrence_key],
+                    sub_idx,
                 )
 
                 new_chunks.append(
@@ -281,12 +355,9 @@ class MedicalKnowledgeBaseBuilder:
         return source_key, new_chunks
 
     def parse_markdown(
-    self, file_path: Union[str, Path], *, strict: bool = True
-) -> List[MedicalChunk]:
-        """
-        Parse one Markdown file and replace its previously tracked chunks.
-        Attaches explicit file source path context to all raised parsing exceptions.
-        """
+        self, file_path: Union[str, Path], *, strict: bool = True
+    ) -> List[MedicalChunk]:
+        """Parse one Markdown file and replace its previously tracked chunks."""
         path = Path(file_path)
         if not path.exists():
             message = f"Medical knowledge source not found: {path}"
@@ -301,20 +372,17 @@ class MedicalKnowledgeBaseBuilder:
             print(f"WARNING: {message}")
             return []
 
-        # Strip BOM marker automatically for Windows-created files
         content = path.read_text(encoding="utf-8-sig")
 
         try:
             source_key, new_chunks = self._build_chunks(path, content)
         except ValueError as exc:
-            # Attach exact file path to exception message for instant debugging
             err_msg = f"Failed to parse {path}: {exc}"
             if strict:
                 raise ValueError(err_msg) from exc
             print(f"WARNING: skipping {path}: {err_msg}")
             return []
 
-        # Atomic state update: replace tracked chunks only after clean parse
         old_ids = self._source_chunk_ids.get(source_key, set())
         self.chunks = [chunk for chunk in self.chunks if chunk.chunk_id not in old_ids]
         self.chunks.extend(new_chunks)

@@ -12,3 +12,4 @@ requires-python = ">=3.10"
 [tool.setuptools.packages.find]
 where = ["src", "."]
 include = ["rag*", "utils*", "config*", "agent*", "safety*", "models*", "preprocessing*", "tools*"]
+namespaces = false

@@ -10,7 +10,7 @@ import logging
 from enum import Enum
 from typing import Dict, List, Tuple, Any, Iterable, Set
 import config.settings as settings
-from src.safety.guardrails import Guardrails
+from safety.guardrails import Guardrails
 
 logger = logging.getLogger("risk_classifier")
 

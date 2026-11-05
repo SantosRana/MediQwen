@@ -36,7 +36,7 @@ class RetrievalError(RuntimeError):
 # A chunk is "about" a condition only if a NON-generic query word appears in its
 # condition/title metadata. Question words and generic medical words (symptoms,
 # treatment, ...) can never establish that match. Tune _GENERIC_WORDS as needed.
-_SUBJECT_FIELDS = ("condition", "doc_title")  # metadata fields that name what a chunk is about
+_SUBJECT_FIELDS = ("condition", "title")  # metadata fields that name what a chunk is about
 
 _GENERIC_WORDS = {
     # question / filler words
@@ -162,7 +162,7 @@ class MedicalVectorStore:
             metadata.get("condition", ""),
             metadata.get("category", ""),
             metadata.get("section_header", ""),
-            metadata.get("doc_title", ""),
+            metadata.get("title", ""),
         ]
         return " ".join(str(value) for value in fields if value)
 
@@ -255,6 +255,12 @@ class MedicalVectorStore:
         return active
 
     @staticmethod
+    def _is_blank(chunk: Dict) -> bool:
+        """Single definition of a blank chunk, shared by add_documents and replace_source."""
+        content = chunk.get("content")
+        return not isinstance(content, str) or not content.strip()
+
+    @staticmethod
     def _select_mmr_indices(
         embeddings: np.ndarray,
         relevance: np.ndarray,
@@ -288,7 +294,7 @@ class MedicalVectorStore:
             return False
 
         # Blank chunks only add noise to retrieval, so skip them.
-        usable = [c for c in formatted_chunks if str(c.get('content', '')).strip()]
+        usable = [c for c in formatted_chunks if not self._is_blank(c)]
         if len(usable) < len(formatted_chunks):
             logger.warning(f"Skipped {len(formatted_chunks) - len(usable)} blank chunk(s) before insertion.")
         if not usable:
@@ -313,6 +319,11 @@ class MedicalVectorStore:
         Upserts one source file's chunks, then deletes ids that source no longer produces.
         Upserts first, so a failure never leaves a source empty. Returns stale chunks removed.
         """
+        # add_documents() skips blank chunks, so a blank replacement whose id already exists would
+        # leave the OLD version in place (its id counts as "kept"). Reject instead of guessing.
+        if any(self._is_blank(c) for c in formatted_chunks):
+            raise ValueError("Replacement contains blank chunks; fix the source before replacing it.")
+
         new_ids = {c['id'] for c in formatted_chunks}
         if not new_ids:
             raise ValueError("Cannot replace a source with zero chunks.")
@@ -395,9 +406,18 @@ class MedicalVectorStore:
             condition/title shares a non-generic word with the query (subject gate).
         Results carry metadata["score"] (vector distance, when present) and
         metadata["bm25_score"] (when BM25 matched); a result with no "score" is lexical-only.
+        Raises ValueError for invalid rrf_k, lambda_mult, score_threshold or conflicting where/filter.
         """
         if not query or not query.strip() or k <= 0:
             return []
+
+        # Caller errors raise (outside the try below); backend failures follow raise_on_error.
+        if rrf_k <= 0:
+            raise ValueError("rrf_k must be greater than 0.")
+        if not 0.0 <= lambda_mult <= 1.0:
+            raise ValueError("lambda_mult must be between 0 and 1.")
+        if not score_threshold >= 0:  # also rejects NaN
+            raise ValueError("score_threshold must be a non-negative number.")
 
         active_filter = self._resolve_filter(where, filter)
 

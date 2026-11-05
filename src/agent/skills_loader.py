@@ -7,48 +7,27 @@ Loads and caches focused Markdown skill specifications to inject into Ollama pay
 import logging
 from functools import lru_cache
 from pathlib import Path
-from config.settings import BASE_DIR
 
 logger = logging.getLogger("skills_loader")
 
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 SKILLS_DIR = BASE_DIR / "config" / "skills"
 
 
 @lru_cache(maxsize=8)
 def load_skill(skill_name: str) -> str:
     """
-    Load and cache a MediQwen runtime skill specification.
-
-    Args:
-        skill_name: Filename without the .md extension.
-
-    Returns:
-        Skill content, or an empty string if unavailable.
+    Load and cache a MediQwen runtime skill specification from config/skills/.
     """
     file_path = SKILLS_DIR / f"{skill_name}.md"
 
     try:
         content = file_path.read_text(encoding="utf-8").strip()
-
-        logger.debug(
-            "📖 Loaded skill '%s' (%d chars)",
-            skill_name,
-            len(content),
-        )
-
+        logger.debug("📖 Loaded skill '%s' (%d chars)", skill_name, len(content))
         return content
-
     except FileNotFoundError:
-        logger.warning(
-            "⚠️ Skill file not found: %s",
-            file_path,
-        )
+        logger.warning("⚠️ Skill file not found: %s", file_path)
         return ""
-
     except Exception as err:
-        logger.exception(
-            "❌ Failed to load skill '%s': %s",
-            skill_name,
-            err,
-        )
+        logger.exception("❌ Failed to load skill '%s': %s", skill_name, err)
         return ""

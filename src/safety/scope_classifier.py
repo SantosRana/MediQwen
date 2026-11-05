@@ -27,7 +27,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
-from src.models.embeddings import initialize_embeddings, normalize_vectors
+from models.embeddings import initialize_embeddings, normalize_vectors
 
 
 logger = logging.getLogger("mediqwen_scope_classifier")

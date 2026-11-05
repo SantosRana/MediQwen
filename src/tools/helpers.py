@@ -11,13 +11,12 @@ from config.settings import (
     TOKEN_REGEX,
     ALLERGY_KEYWORDS,
     NUTRITION_KEYWORDS,
-    STOPWORDS,
     _SCAFFOLD_WORDS,
 )
 
 
 def normalize_query(query: str) -> str:
-    """Applies strict high-performance regex sequence normalization patterns."""
+    """Normalize a query by removing configured structural and filler phrases."""
     if not query:
         return ""
 
@@ -69,65 +68,112 @@ def build_metadata(source, url, condition, section, trust_score, risk, category)
     }
 
 
-# =======================================================================
 # SHARED QUERY INTENT RESOLVER & TEMPLATES
-# =======================================================================
+# =========================================
 
 _INTENT_PATTERNS = [
-    ("treatment",  r"\b(?:treat\w*|cure[sd]?|curing|manag(?:e|ing|ement)|remed(?:y|ies)|relie(?:f|ve|ving)|medications?|medicines?|ointments?|creams?|options?)\b"),
-    ("causes",     r"\b(?:caus(?:e|es|ed|ing)|trigger\w*|reasons?|why|what (?:could|might|may) be|what(?:'s| is) (?:this|that|it|wrong))\b"),
-    ("symptoms",   r"\b(?:symptoms?|signs?)\b"),
-    ("prevention", r"\b(?:prevent\w*|avoid\w*)\b"),
-    ("urgency",    r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)|what (?:should i do|to do)|what do i do)\b"),
+    ("treatment",     r"\b(?:treat\w*|cure[sd]?|curing|manag(?:e|ing|ement)|remed(?:y|ies)|relie(?:f|ve|ving)|medications?|medicines?|ointments?|creams?)\b"),
+    ("causes",        r"\b(?:caus(?:e|es|ed|ing)|trigger\w*|reasons?|why|what (?:could|might|may) be|what(?:'s| is) (?:this|that|it|wrong))\b"),
+    ("symptoms",      r"\b(?:symptoms?|signs?)\b"),
+    ("diagnosis",     r"\b(?:diagnos\w*|tests?|testing|screening|investigations?|work[- ]?up)\b"),
+    ("prevention",    r"\b(?:prevent\w*)\b"),
+    ("complications", r"\bcomplications?\b"),
+    ("side_effects",  r"\bside effects?\b"),
+    ("risks",         r"\b(?:risks?|risk factors?)\b"),
+    ("guidelines",    r"\b(?:guidelines?|recommendations?|evidence[- ]based)\b"),
+    ("urgency",       r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)(?: (?:a|the) (?:doctor|gp|physician|specialist))?|what (?:should i do|to do)|what do i do)\b"),
 ]
 _INTENT_REGEX = {name: re.compile(pat) for name, pat in _INTENT_PATTERNS}
 
+# Natural reading order when several intents are joined into one query
+_DISPLAY_ORDER = (
+    "symptoms",
+    "causes",
+    "diagnosis",
+    "treatment",
+    "prevention",
+    "complications",
+    "side_effects",
+    "risks",
+    "guidelines",
+    "urgency",
+)
+
 _INTENT_LABELS = {
-    "causes": "possible causes",
-    "symptoms": "symptoms",
-    "treatment": "treatment",
-    "prevention": "prevention",
-    "urgency": "when to see a doctor",
+    "causes":        "possible causes",
+    "symptoms":      "symptoms",
+    "diagnosis":     "diagnosis and testing",
+    "treatment":     "treatment",
+    "prevention":    "prevention",
+    "complications": "complications",
+    "side_effects":  "side effects",
+    "risks":         "risk factors",
+    "guidelines":    "clinical guidelines",
+    "urgency":       "when to see a doctor",
 }
 
 _WEB_TEMPLATES = {
-    "causes":     "possible causes of {subject}{loc}",
-    "symptoms":   "{subject}{loc} symptoms",
-    "treatment":  "{subject}{loc} treatment",
-    "prevention": "{subject}{loc} prevention",
-    "urgency":    "{subject}{loc} when to see a doctor",
+    "causes":        "possible causes of {subject}{loc}",
+    "symptoms":      "{subject}{loc} symptoms",
+    "diagnosis":     "{subject}{loc} diagnosis and testing",
+    "treatment":     "{subject}{loc} treatment",
+    "prevention":    "{subject}{loc} prevention",
+    "complications": "{subject}{loc} complications",
+    "side_effects":  "{subject}{loc} side effects",
+    "risks":         "{subject}{loc} risk factors",
+    "guidelines":    "{subject}{loc} clinical guidelines",
+    "urgency":       "{subject}{loc} when to see a doctor",
 }
 
 _WEB_PAIR_TEMPLATES = {
+    # --- Existing Pairs ---
     frozenset({"causes", "symptoms"}):        "{subject}{loc} possible causes and symptoms",
     frozenset({"treatment", "causes"}):       "{subject}{loc} causes and treatment",
     frozenset({"treatment", "symptoms"}):     "{subject}{loc} symptoms and treatment",
     frozenset({"causes", "urgency"}):         "{subject}{loc} possible causes and when to see a doctor",
     frozenset({"symptoms", "prevention"}):    "{subject}{loc} symptoms and prevention",
     frozenset({"treatment", "prevention"}):   "{subject}{loc} treatment and prevention",
+    frozenset({"diagnosis", "treatment"}):    "{subject}{loc} diagnosis and treatment",
+
+    # --- Optional Clean Additions for New Intents ---
+    frozenset({"symptoms", "complications"}): "{subject}{loc} symptoms and complications",
+    frozenset({"causes", "risks"}):           "{subject}{loc} causes and risk factors",
+    frozenset({"diagnosis", "guidelines"}):   "{subject}{loc} diagnosis guidelines",
 }
 
 _STANDALONE_WEB_TEMPLATES = {
-    "symptoms":   "{topic} symptoms",
-    "causes":     "causes of {topic}",
-    "treatment":  "treatment for {topic}",
-    "prevention": "how to prevent {topic}",
-    "urgency":    "{topic} when to seek medical care",
+    "symptoms":      "{topic} symptoms",
+    "causes":        "causes of {topic}",
+    "diagnosis":     "how is {topic} diagnosed",
+    "treatment":     "treatment for {topic}",
+    "prevention":    "how to prevent {topic}",
+    "complications": "complications of {topic}",
+    "side_effects":  "side effects of {topic}",
+    "risks":         "risk factors for {topic}",
+    "guidelines":    "clinical guidelines for {topic}",
+    "urgency":       "{topic} when to seek medical care",
 }
 
 _LOCAL_INTENT_KEYWORD = {
-    "treatment":  "treatment",
-    "causes":     "causes",
-    "symptoms":   "symptoms",
-    "prevention": "prevention",
-    "urgency":    "when to seek medical care",
+    "treatment":     "treatment",
+    "causes":        "causes",
+    "symptoms":      "symptoms",
+    "diagnosis":     "diagnosis",
+    "prevention":    "prevention",
+    "complications": "complications",
+    "side_effects":  "side effects",
+    "risks":         "risk factors",
+    "guidelines":    "guidelines",
+    "urgency":       "when to seek medical care",
 }
+
 
 _BODY_PARTS = (
     "forearm|arm|elbow|wrist|hand|finger|thumb|shoulder|neck|scalp|face|cheek|forehead|"
     "eyelid|lip|chest|back|abdomen|stomach|groin|thigh|knee|shin|calf|leg|ankle|foot|toe|"
     "heel|armpit|buttock|nail"
 )
+
 _SIDE_MODIFIERS = {"left", "right", "upper", "lower", "inner", "outer", "middle"}
 
 _LOCATION_MODIFIERS = "|".join(_SIDE_MODIFIERS)
@@ -149,9 +195,14 @@ class QueryIntent:
     """Resolved retrieval intent. Built once, consumed by local and web query builders."""
     user_query: str                  # original, untouched
     subject: Optional[str]           # clinical_subject from state
-    intents: Tuple[str, ...]         # up to two, in priority order
+    intents: Tuple[str, ...]         # up to three, in priority order
     location: Optional[str]          # explicit, relevant, not already in subject
     clean_query: str                 # normalize_query(user_query)
+
+
+def _join_intent_labels(intents: Tuple[str, ...]) -> str:
+    ordered = sorted(intents, key=_DISPLAY_ORDER.index)
+    return " and ".join(_INTENT_LABELS[n] for n in ordered)
 
 
 def _tokens(text: str) -> set:
@@ -176,7 +227,7 @@ def _is_relational(query: str) -> bool:
     return len(segs) > 1 and bool(_scaffold_tokens(segs[0])) and bool(_scaffold_tokens(segs[-1]))
 
 
-def _extract_intents(query_lower: str, limit: int = 2) -> Tuple[str, ...]:
+def _extract_intents(query_lower: str, limit: int = 3) -> Tuple[str, ...]:
     return tuple(n for n, rx in _INTENT_REGEX.items() if rx.search(query_lower))[:limit]
 
 
@@ -280,14 +331,14 @@ def build_standalone_web_query(intent: QueryIntent) -> str:
     if _is_relational(intent.user_query):
         return " ".join(_scaffold_tokens(intent.user_query))
 
-    if len(intent.intents) == 2:
-        return f"{topic} " + " and ".join(_INTENT_LABELS[n] for n in intent.intents)
+    if len(intent.intents) >= 2:
+        return f"{topic} {_join_intent_labels(intent.intents)}"
 
     return _STANDALONE_WEB_TEMPLATES[intent.intents[0]].format(topic=topic)
 
 
 def build_local_query(intent: QueryIntent) -> str:
-    """Local hybrid-search query builder preserving full sentence structure for BGE vector similarity (d <= 0.55)."""
+    """Local hybrid-search query builder preserving full sentence structure for BGE vector similarity (d <= 0.65)."""
     if intent.subject and not re.search(
         rf"\b{re.escape(intent.subject)}\b", intent.user_query, flags=re.IGNORECASE
     ):
@@ -332,11 +383,24 @@ def build_web_query(intent: QueryIntent) -> str:
     if len(intent.intents) == 1 and intent.intents[0] in _WEB_TEMPLATES:
         return _WEB_TEMPLATES[intent.intents[0]].format(subject=subj_loc, loc="")
 
-    labels = " and ".join(_INTENT_LABELS[name] for name in intent.intents)
-    return f"{subj_loc} {labels}"
+    return f"{subj_loc} {_join_intent_labels(intent.intents)}"
 
 
 def resolve_search_domain(intent: QueryIntent) -> str:
     """Routes domain intent from subject + clean user query."""
     probe = " ".join(x for x in (intent.subject, intent.clean_query) if x)
     return detect_search_domain(probe)
+
+
+def is_usable_subject(subject: str, max_words: int = 5) -> bool:
+    """
+    Guards dynamically extracted subjects (the generic 'what is ...' pattern captures anything).
+    Rejects intent phrases ('causing this on my forearm', 'the treatment'), overly long
+    captures, and subjects with nothing left after removing scaffold words.
+    """
+    s = (subject or "").lower().strip()
+    if not s or len(s.split()) > max_words:
+        return False
+    if any(rx.search(s) for rx in _INTENT_REGEX.values()):
+        return False
+    return bool(_scaffold_tokens(s))
