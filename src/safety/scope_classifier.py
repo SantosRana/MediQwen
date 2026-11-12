@@ -204,10 +204,12 @@ class BGEScopeClassifier:
     using cosine similarity.
     """
 
-    def __init__(self):
+    def __init__(self, embeddings=None):
         logger.info("Initializing BGE scope classifier...")
 
-        self.hf_embeddings = initialize_embeddings()
+        self.hf_embeddings = self.hf_embeddings = (
+        embeddings if embeddings is not None else initialize_embeddings()
+    )
         self.prototype_embeddings: Dict[str, np.ndarray] = {}
 
         for scope, examples in SCOPE_PROTOTYPES.items():

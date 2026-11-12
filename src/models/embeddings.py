@@ -3,7 +3,6 @@
 from typing import Optional
 from langchain_huggingface import HuggingFaceEmbeddings
 import torch
-import sys
 from pathlib import Path
 import numpy as np
 from config.settings import (

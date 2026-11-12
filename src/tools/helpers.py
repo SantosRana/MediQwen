@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
+import unicodedata
 
 from config.settings import (
     STRUCTURAL_PHRASES,
@@ -15,30 +16,82 @@ from config.settings import (
 )
 
 
+# Remove characters commonly used to visually/logically split safety keywords.
+# Preserve ZWJ (U+200D), which is meaningful in some scripts and emoji.
+_INVISIBLE_CHARS = dict.fromkeys(
+    map(
+        ord,
+        (
+            "\u200b", "\u2060", "\ufeff", "\u00ad",
+            "\u061c", "\u200e", "\u200f",
+            "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+            "\u2066", "\u2067", "\u2068", "\u2069",
+        ),
+    ),
+    None,
+)
+
+_QUOTE_MAP = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201b": "'", "\u02bc": "'", "\u2032": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u2033": '"',
+})
+
+
+def normalize_input_text(text: str) -> str:
+    """
+    Normalize untrusted input for safety inspection without flattening structure.
+
+    Preserves case, punctuation, tabs, newlines, and code syntax. Removes
+    selected invisible/bidirectional formatting controls and other Cc controls.
+    Does not lowercase, strip, or collapse whitespace. Idempotent.
+    """
+    if not isinstance(text, str):
+        return ""
+
+    text = unicodedata.normalize("NFKC", text)
+    text = text.translate(_QUOTE_MAP).translate(_INVISIBLE_CHARS)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    return "".join(
+        ch for ch in text
+        if ch in "\n\t" or unicodedata.category(ch) != "Cc"
+    )
+    
+
 def normalize_query(query: str) -> str:
-    """Normalize a query by removing configured structural and filler phrases."""
+    """
+    Reduce a user query to a compact search string for RETRIEVAL (BM25 / vector
+    search / web search). Not for safety checks; use normalize_input_text() there.
+
+    Steps:
+        1. normalize_input_text() (smart quotes, NFKC, invisible characters).
+        2. Lowercase.
+        3. Remove configured structural phrases ("what is the", "tell me about")
+           and fillers ("please", "can you") from settings.
+        4. Remove apostrophes without leaving a gap ("can't" -> "cant",
+           "doesn't" -> "doesnt"), matching the contraction forms in _SCAFFOLD_WORDS.
+        5. Replace other punctuation with spaces, keeping hyphens inside words
+           ("heart-healthy") and decimal points between digits ("38.5").
+        6. Collapse whitespace and strip.
+
+    Returns "" for empty or non-string input.
+    """
     if not query:
         return ""
 
-    text = query.lower()
+    text = normalize_input_text(query).lower()
 
-    # Safely apply structural phrase cleanups
-    for pattern in STRUCTURAL_PHRASES:
+    for pattern in list(STRUCTURAL_PHRASES) + list(QUERY_FILLERS):
         if isinstance(pattern, re.Pattern):
             text = pattern.sub(" ", text)
         else:
             text = re.sub(r"\b" + re.escape(str(pattern)) + r"\b", " ", text)
 
-    # Safely apply filler cleanups
-    for pattern in QUERY_FILLERS:
-        if isinstance(pattern, re.Pattern):
-            text = pattern.sub(" ", text)
-        else:
-            text = re.sub(r"\b" + re.escape(str(pattern)) + r"\b", " ", text)
-
-    text = re.sub(r"[^\w\s-]", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
+    text = text.replace("'", "")
+    text = re.sub(r"[^\w\s.\-]", " ", text)           # drop punctuation except . and -
+    text = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", text)   # keep dots only between digits
+    text = re.sub(r"(?<!\w)-|-(?!\w)", " ", text)     # drop stray hyphens
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def detect_search_domain(query: str) -> str:
