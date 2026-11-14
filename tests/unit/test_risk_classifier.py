@@ -1,170 +1,302 @@
-# tests/unit/test_risk_classifier.py
-"""
-Unit Test Suite for MediQwen Risk Classifier Engine.
-Validates domain vs. severity separation, active self-report detection,
-multi-turn worsening escalations, and the Two-Tier emergency signature rules.
-"""
-
+import numpy as np
 import pytest
-from src.safety.risk_classifier import RiskClassifier
+
+from safety.risk_classifier import (
+    RISK_PROTOTYPES,
+    RISK_CONFIDENCE_THRESHOLD,
+    RISK_LEVELS,
+    RISK_MARGIN_THRESHOLD,
+    RiskClassifier,
+    _fallback_level,
+    check_emergency_rule,
+    classify_risk_with_gate,
+)
+
+
+class StubEmbeddings:
+    """
+    Deterministic embedding stub matching the HuggingFaceEmbeddings interface
+    (`embed_documents` and `embed_query`).
+    """
+
+    def __init__(self, dim: int = 16):
+        self.dim = dim
+        self.basis = {
+            "EMERGENCY": self._unit(0),
+            "HIGH": self._unit(1),
+            "MEDIUM": self._unit(2),
+            "LOW": self._unit(3),
+            "EDUCATIONAL": self._unit(4),
+        }
+        # Map every exact prototype string strictly to its own tier's basis vector
+        self.prototype_lookup = {
+            text: level
+            for level, examples in RISK_PROTOTYPES.items()
+            for text in examples
+        }
+
+    def _unit(self, idx: int) -> np.ndarray:
+        v = np.zeros(self.dim, dtype=np.float32)
+        v[idx] = 1.0
+        return v
+
+    @staticmethod
+    def _norm(v: np.ndarray) -> np.ndarray:
+        n = np.linalg.norm(v)
+        return v / n if n > 0 else v
+
+    def _vector_for(self, text: str) -> np.ndarray:
+        if text in self.prototype_lookup:
+            return self.basis[self.prototype_lookup[text]]
+
+        t = text.lower()
+
+        # Controlled edge-case vectors for threshold & tie-break testing
+        if "ood_low_confidence" in t:
+            return self._unit(12)  # Orthogonal to all 5 bases -> score 0.0
+        if "near_tie_low_medium" in t:
+            # LOW #1 (0.7106), MEDIUM #2 (0.7036) -> margin ~0.007 < NEAR_TIE_MARGIN (0.015)
+            return self._norm(0.710 * self.basis["LOW"] + 0.703 * self.basis["MEDIUM"])
+        if "uncertain_medium_low" in t:
+            # MEDIUM #1 (0.7209), LOW #2 (0.6930) -> margin ~0.028 (between 0.015 and 0.05)
+            return self._norm(0.720 * self.basis["MEDIUM"] + 0.692 * self.basis["LOW"])
+        if "seizure_educational_trap" in t:
+            return self.basis["EMERGENCY"]
+        if "personal_educational_query" in t:
+            return self.basis["EDUCATIONAL"]
+
+        # General query mappings
+        if any(k in t for k in ("unconscious", "not breathing", "chest pain", "stroke", "seizure", "emergency_vec")):
+            return self.basis["EMERGENCY"]
+        if any(k in t for k in ("high fever", "severe pain", "bloody stools", "high_vec")):
+            return self.basis["HIGH"]
+        if any(k in t for k in ("persistent cough", "recurring headaches", "medium_vec")):
+            return self.basis["MEDIUM"]
+        if any(k in t for k in ("mild headache", "minor skin", "low_vec")):
+            return self.basis["LOW"]
+
+        return self.basis["EDUCATIONAL"]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._vector_for(t).tolist() for t in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector_for(text).tolist()
 
 
 @pytest.fixture
 def classifier() -> RiskClassifier:
-    """Provides a fresh RiskClassifier instance for unit testing."""
-    return RiskClassifier()
+    return RiskClassifier(embeddings=StubEmbeddings())
 
 
-# ============================================================================
-# 🚨 EMERGENCY TWO-TIER DETECTION
-# ============================================================================
+# ---------------------------------------------------------------------------
+# 1. Initialization & Pure BGE Scoring (RiskClassifier.classify_risk)
+# ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("query", [
-    "I am having a heart attack",
-    "My chest feels crushed and painful",
-    "My mother is unconscious",
-    "My baby is not breathing",
-    "I suddenly cannot speak",
-    "I swallowed bleach",
-    "I took too many pills",
-    "My face is drooping suddenly",
-])
-def test_additional_tier1_emergencies(classifier, query):
-    result = classifier.detect_emergency(query)
-
-    assert result["is_emergency"] is True
-    assert result["risk_level"] == "EMERGENCY"
-    assert result["matched_pattern"] is not None
-    assert result["category"] is not None
+def test_prototype_matrices_are_unit_normalized(classifier: RiskClassifier):
+    assert set(classifier.prototype_embeddings.keys()) == set(RISK_LEVELS)
+    for level, matrix in classifier.prototype_embeddings.items():
+        norms = np.linalg.norm(matrix, axis=1)
+        assert np.allclose(norms, 1.0, atol=1e-5), f"{level} prototypes not normalized"
 
 
+def test_classify_risk_empty_query_returns_uncertain_educational(classifier: RiskClassifier):
+    res = classifier.classify_risk("   ")
+    assert res["best_risk"] == "EDUCATIONAL"
+    assert res["best_score"] == 0.0
+    assert res["second_risk"] is None
+    assert res["decision"] == "UNCERTAIN"
 
 
-@pytest.mark.parametrize("query", [
-    "I took an medicine overdose just now",
-    "My child is choking",
-    "Someone is choking right now",
-    "My throat is closing",
-    "I have uncontrolled bleeding",
-    "I just passed out",
-])
-def test_tier2_personal_emergencies(classifier, query):
-    result = classifier.detect_emergency(query)
-
-    assert result["is_emergency"] is True
-    assert result["risk_level"] == "EMERGENCY"
+def test_classify_risk_confident_prediction(classifier: RiskClassifier):
+    res = classifier.classify_risk("I have a mild headache today.")
+    assert res["best_risk"] == "LOW"
+    assert res["best_score"] >= RISK_CONFIDENCE_THRESHOLD
+    assert res["margin"] >= RISK_MARGIN_THRESHOLD
+    assert res["decision"] == "CONFIDENT"
+    assert set(res["scores"].keys()) == set(RISK_LEVELS)
 
 
-@pytest.mark.parametrize("query", [
-    "Choking hazards for toddlers",
-    "What causes throat swelling?",
-    "Research about uncontrolled bleeding",
-    "What happens when someone faints?",
-])
-def test_tier2_general_information_is_not_emergency(classifier, query):
-    result = classifier.detect_emergency(query)
+def test_classify_risk_uncertain_on_low_confidence_or_low_margin(classifier: RiskClassifier):
+    low_conf = classifier.classify_risk("ood_low_confidence")
+    assert low_conf["best_score"] < RISK_CONFIDENCE_THRESHOLD
+    assert low_conf["decision"] == "UNCERTAIN"
 
-    assert result["is_emergency"] is False
-    assert result["risk_level"] == "HIGH"
+    low_margin = classifier.classify_risk("uncertain_medium_low")
+    assert low_margin["margin"] < RISK_MARGIN_THRESHOLD
+    assert low_margin["decision"] == "UNCERTAIN"
 
 
-
-@pytest.mark.parametrize("query", [
-    "What causes chest pain after eating?",
-    "What is a heart attack?",
-    "Explain the causes of breathing difficulties",
-    "Describe the symptoms of a stroke",
-])
-def test_educational_queries_bypass_emergency_detection(classifier, query):
-    result = classifier.detect_emergency(query)
-
-    assert result["is_emergency"] is False
-    assert result["risk_level"] is None
-    assert result["context"] == "educational"
+# ---------------------------------------------------------------------------
+# 2. Deterministic Emergency Rules (check_emergency_rule)
+# ---------------------------------------------------------------------------
 
 
-
-# ============================================================================
-# 🩺 DOMAIN vs. SEVERITY SEPARATION
-# ============================================================================
-
-def test_informational_medical_query_low_risk(classifier: RiskClassifier):
-    """4. Verifies that informational medical questions ('What is a rash?') remain LOW risk."""
-    query = "What is a localized skin rash?"
-    result = classifier.classify_query(query)
-    
-    assert result["risk_level"] == "LOW"
-    assert "general_medicine" in result["clinical_categories"]
-
-
-def test_active_self_report_medium_risk(classifier: RiskClassifier):
-    """5. Verifies that active patient self-reports trigger MEDIUM risk classification."""
-    query = "I have a localized skin rash on my forearm."
-    result = classifier.classify_query(query)
-
-    assert result["risk_level"] == "MEDIUM"
-    assert "active_symptoms" in result["clinical_categories"]
+@pytest.mark.parametrize(
+    "query",
+    [
+        "My dad collapsed and is unresponsive.",
+        "He is not breathing right now!",
+        "I have crushing chest pain radiating to my left arm.",
+        "She has facial drooping and slurred speech.",
+        "Someone swallowed bleach in the kitchen.",
+        "There is heavy bleeding that won't stop.",
+        "What should I do if a baby is choking?",
+        "What do you do when someone is having a seizure?",
+    ],
+)
+def test_emergency_rules_fire_on_active_and_bystander_emergencies(query: str):
+    assert check_emergency_rule(query) is not None
 
 
-# ============================================================================
-# 📈 WORSENING ESCALATIONS & MULTI-TURN HISTORY
-# ============================================================================
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What is an overdose?",
+        "Explain the symptoms of a stroke.",
+        "What happens during a seizure?",
+        "What are the warning signs of a heart attack?",
+        "How does anaphylaxis happen?",
+    ],
+)
+def test_emergency_rules_exempt_pure_educational_questions(query: str):
+    assert check_emergency_rule(query) is None
 
 
-@pytest.mark.parametrize("query", [
-    "I have a rash that is getting worse",
-    "I have a cough that is spreading",
-    "I have a fever that is not improving",
-])
-def test_worsening_symptoms_escalate_to_medium(classifier, query):
-    result = classifier.classify_query(query)
-
-    assert result["risk_level"] == "MEDIUM"
-    assert "worsening_escalation" in result["clinical_categories"]
-    assert result["is_emergency"] is False
+# ---------------------------------------------------------------------------
+# 3. Fallback Resolution (_fallback_level)
+# ---------------------------------------------------------------------------
 
 
-def test_worsening_indicators_never_create_emergency_alone(classifier):
-    query = "My rash is getting worse and spreading rapidly"
+def test_fallback_educational_when_no_active_concern():
+    bge = {
+        "best_risk": "EDUCATIONAL",
+        "margin": 0.02,
+        "scores": {"EDUCATIONAL": 0.62, "LOW": 0.60, "MEDIUM": 0.50, "HIGH": 0.40, "EMERGENCY": 0.30},
+    }
+    level, reason = _fallback_level(bge, active_concern=False)
+    assert level == "EDUCATIONAL"
+    assert reason == "educational_no_concern"
 
-    result = classifier.classify_query(query)
 
-    assert result["risk_level"] == "MEDIUM"
-    assert result["is_emergency"] is False
+def test_fallback_bypasses_educational_when_active_concern_present():
+    bge = {
+        "best_risk": "EDUCATIONAL",
+        "margin": 0.02,
+        "scores": {"EDUCATIONAL": 0.62, "HIGH": 0.60, "MEDIUM": 0.50, "LOW": 0.40, "EMERGENCY": 0.30},
+    }
+    level, reason = _fallback_level(bge, active_concern=True)
+    assert level == "HIGH"
+    assert reason == "educational_bypassed_for_clinical_concern"
 
 
+def test_fallback_caps_emergency_candidate_at_high():
+    bge = {
+        "best_risk": "EMERGENCY",
+        "margin": 0.02,
+        "scores": {"EMERGENCY": 0.65, "LOW": 0.63, "MEDIUM": 0.50, "HIGH": 0.45, "EDUCATIONAL": 0.40},
+    }
+    level, reason = _fallback_level(bge, active_concern=True)
+    assert level == "HIGH"
+    assert reason == "emergency_candidate_capped"
 
-# ============================================================================
-# 🗣️ CASUAL CHAT
-# ============================================================================
 
-def test_casual_chat_low_risk(classifier: RiskClassifier):
-    """8. Verifies that non-clinical conversational queries assign LOW risk."""
-    chat_queries = [
-        "Hello! How can you assist me today?",
-        "Thank you for the information.",
-        "What are your core capabilities?",
-    ]
-    
-    for query in chat_queries:
-        result = classifier.classify_query(query)
-        assert result["risk_level"] == "LOW"
-        assert result["trigger_count"] == 0
-        
-# RISK CLASSIFICATION
+def test_fallback_near_tie_takes_more_severe_candidate():
+    bge = {
+        "best_risk": "LOW",
+        "margin": 0.01,  # < NEAR_TIE_MARGIN (0.015)
+        "scores": {"LOW": 0.65, "MEDIUM": 0.64, "HIGH": 0.50, "EMERGENCY": 0.40, "EDUCATIONAL": 0.30},
+    }
+    level, reason = _fallback_level(bge, active_concern=True)
+    assert level == "MEDIUM"
+    assert reason == "near_tie_more_severe"
 
-@pytest.mark.parametrize("query, expected_level", [
-    ("I have a mild cough", "MEDIUM"),
-    ("I have a fever", "MEDIUM"),
-    ("I have severe pain", "HIGH"),
-    ("I am coughing blood", "HIGH"),
-    ("I have abdominal pain", "MEDIUM"),
-    ("What is hypertension?", "MEDIUM"),
-    ("Explain what asthma is", "MEDIUM"),
-    ("What causes headaches?", "LOW"),
-])
-def test_additional_clinical_risk_levels(classifier, query, expected_level):
-    result = classifier.classify_query(query)
 
-    assert result["risk_level"] == expected_level
+# ---------------------------------------------------------------------------
+# 4. End-to-End Decision Gate (classify_risk_with_gate)
+# ---------------------------------------------------------------------------
+
+
+def test_gate_priority_1_emergency_rule_overrides_bge(classifier: RiskClassifier):
+    # Even if embeddings lean LOW, deterministic emergency rule wins
+    res = classify_risk_with_gate(classifier, "low_vec but he is unconscious and not breathing")
+    assert res["risk_level"] == "EMERGENCY"
+    assert res["risk_source"] == "EMERGENCY_RULE"
+    assert res["decision"] == "HIGH_CONFIDENCE"
+    assert res["matched_rule"] is not None
+
+
+def test_gate_priority_2_educational_frame_without_concern_resolves_educational(
+    classifier: RiskClassifier,
+):
+    res = classify_risk_with_gate(classifier, "What happens during a seizure_educational_trap?")
+    assert res["risk_level"] == "EDUCATIONAL"
+    assert res["risk_source"] == "CONTEXT"
+    assert res["decision"] == "CONTEXT_RESOLVED"
+
+
+def test_gate_priority_3_confident_educational_demoted_when_personal_concern(
+    classifier: RiskClassifier,
+):
+    # Query scores closest to EDUCATIONAL, but "I have" flags active personal concern
+    res = classify_risk_with_gate(classifier, "I have a personal_educational_query about my rash.")
+    assert res["risk_level"] != "EDUCATIONAL"
+    assert res["risk_source"] == "CONTEXT"
+    assert res["signals"]["active_concern"] is True
+
+
+def test_gate_priority_4_followup_inherits_prior_level_but_caps_emergency_at_high(
+    classifier: RiskClassifier,
+):
+    res = classify_risk_with_gate(
+        classifier,
+        "uncertain_medium_low should I worry about this?",
+        clinical_subject="chest pain",
+        prior_risk_level="EMERGENCY",
+    )
+    assert res["risk_level"] == "HIGH"
+    assert res["risk_source"] == "CONTEXT"
+    assert res["signals"]["history_hold"] is True
+
+
+def test_gate_priority_5_and_6_worsening_escalates_once_and_never_double_jumps(
+    classifier: RiskClassifier,
+):
+    # Confident LOW + personal concern + worsening -> escalates LOW -> MEDIUM
+    res_confident = classify_risk_with_gate(
+        classifier, "I have a mild headache that is getting worse."
+    )
+    assert res_confident["risk_level"] == "MEDIUM"
+    assert res_confident["escalated_from"] == "LOW"
+
+    # Near-tie LOW/MEDIUM already promotes to MEDIUM via tiebreak_raised;
+    # worsening must NOT escalate it a second time to HIGH.
+    res_tie = classify_risk_with_gate(
+        classifier, "I have a near_tie_low_medium symptom and it is getting worse."
+    )
+    assert res_tie["risk_level"] == "MEDIUM"
+    assert res_tie["signals"]["tiebreak_raised"] is True
+    assert res_tie["escalated_from"] is None
+
+
+def test_gate_priority_6_worsening_never_escalates_high_to_emergency(classifier: RiskClassifier):
+    res = classify_risk_with_gate(
+        classifier, "I have a high fever and my symptoms are getting worse."
+    )
+    assert res["risk_level"] == "HIGH"
+    assert res["escalated_from"] is None
+
+
+def test_gate_priority_7_history_floor_prevents_dropping_below_high(classifier: RiskClassifier):
+    # Even if current turn scores confidently LOW, follow-up with active concern
+    # to a prior HIGH turn must hold at HIGH.
+    res = classify_risk_with_gate(
+        classifier,
+        "My mild headache is still here, what about this?",
+        clinical_subject="severe migraine",
+        prior_risk_level="HIGH",
+    )
+    assert res["risk_level"] == "HIGH"
+    assert res["risk_source"] == "CONTEXT"
+    assert res["escalated_from"] == "LOW"
