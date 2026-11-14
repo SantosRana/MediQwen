@@ -14,10 +14,11 @@ import hashlib
 # Framework Imports
 from agent.skills_loader import load_skill
 from agent.state import AgentState
-from safety.risk_classifier import RiskClassifier
+from safety.risk_classifier import RiskClassifier, classify_risk_with_gate
 from safety.guardrails import Guardrails
 from safety.scope_classifier import BGEScopeClassifier, classify_scope_with_gate
-from rag.vector_store import MedicalVectorStore
+from rag.vector_store import MedicalVectorStore, vector_store
+from rag.evidence_validator import validate_evidence, SUFFICIENT, PARTIAL, INSUFFICIENT
 from tools.web_scraper import MedicalWebScraper
 from config.settings import *
 from tools.helpers import *
@@ -27,9 +28,9 @@ from preprocessing.image_processor import MedicalImageProcessor
 logger = logging.getLogger("medigemma_nodes")
 
 # --- Initialize Core Components Once (Saves Memory & Inits Database) ---
-risk_classifier = RiskClassifier()
+risk_classifier = RiskClassifier(embeddings=vector_store.embeddings)
 guardrails = Guardrails()
-scope_classifier = BGEScopeClassifier()
+scope_classifier = BGEScopeClassifier(embeddings=vector_store.embeddings)
 vector_store = MedicalVectorStore()
 web_scraper = MedicalWebScraper() 
 image_processor = MedicalImageProcessor() 
@@ -42,25 +43,27 @@ image_processor = MedicalImageProcessor()
 def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     """
     Node 1: Dialogue Manager FSM.
-    Enforces safety boundaries, multimodal context boundaries, semantic scope 
+    Enforces safety boundaries, multimodal context boundaries, semantic scope
     classification, and context resolution.
     Determines authoritative dialogue state, subject memory, and retrieval flags.
     """
     logger.info("=== [Node: Dialogue Manager FSM] ===")
 
     user_query = state.get("user_query", "").strip()
-    
+
     # 1. Image presence detection for current turn
     image_path = state.get("image_path")
     incoming_payload = state.get("processed_image_payload")
-    
+
     # Require an explicit image_path for a new image turn; clear stale payloads on text-only turns
-    has_image = bool(image_path) or (bool(incoming_payload) and state.get("dialog_state") == "multimodal_triage")
+    has_image = bool(image_path) or (
+        bool(incoming_payload) and state.get("dialog_state") == "multimodal_triage"
+    )
     processed_image_payload = incoming_payload if has_image else None
 
     previous_state = str(state.get("dialog_state", "chat")).lower().strip()
     existing_subject = state.get("clinical_subject")
-    
+
     followup_pending_in = state.get("followup_pending", False)
     trace = state.get("routing_trace", []) or []
     query_lower = user_query.lower().strip()
@@ -108,17 +111,25 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         is_explicit_continuation = False
         if existing_subject:
             dynamic_continuation_patterns = CONTINUATION_PATTERNS + [
-                r"\b(image|photo|picture)\s+of\s+my\s+" + re.escape(existing_subject) + r"\b"
+                r"\b(image|photo|picture)\s+of\s+my\s+"
+                + re.escape(existing_subject)
+                + r"\b"
             ]
             is_explicit_continuation = any(
                 re.search(p, query_lower) for p in dynamic_continuation_patterns
             )
 
         if is_explicit_continuation:
-            logger.info("📸 Image attached with explicit continuation -> Preserving subject: '%s'", existing_subject)
+            logger.info(
+                "📸 Image attached with explicit continuation -> Preserving subject: '%s'",
+                existing_subject,
+            )
             active_subject = existing_subject
         else:
-            logger.info("📸 New image detected -> Clearing stale subject: '%s'", existing_subject)
+            logger.info(
+                "📸 New image detected -> Clearing stale subject: '%s'",
+                existing_subject,
+            )
             active_subject = None
 
         logger.info(
@@ -143,7 +154,8 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "processed_image_payload": processed_image_payload,
             "query_intent": query_intent,
             "process_image": True,
-            "routing_trace": trace + [
+            "routing_trace": trace
+            + [
                 f"dialogue_mgr: scope=MULTIMODAL | state=multimodal_triage | retrieval={has_clinical_intent} | subject={active_subject}"
             ],
         }
@@ -175,7 +187,10 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             match = re.search(pattern, query_lower)
             if match:
                 matched_new_subject = match.group(1).strip()
-                logger.info("🎯 Clinical subject matched from configured pattern: '%s'", matched_new_subject)
+                logger.info(
+                    "🎯 Clinical subject matched from configured pattern: '%s'",
+                    matched_new_subject,
+                )
                 break
 
         if matched_new_subject:
@@ -193,10 +208,16 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
                     ).strip()
 
                     if clean_subject and not is_usable_subject(clean_subject):
-                        logger.info("🚫 Dynamic subject rejected (not a usable topic): '%s'", clean_subject)
+                        logger.info(
+                            "🚫 Dynamic subject rejected (not a usable topic): '%s'",
+                            clean_subject,
+                        )
                     elif clean_subject:
                         clinical_subject = clean_subject
-                        logger.info("🎯 Clinical subject extracted via dynamic fallback: '%s'", clinical_subject)
+                        logger.info(
+                            "🎯 Clinical subject extracted via dynamic fallback: '%s'",
+                            clinical_subject,
+                        )
                         break
 
     # Re-sync query_intent if the subject changed during Step 3
@@ -282,40 +303,49 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         "requires_retrieval": requires_retrieval,
         "clinical_subject": clinical_subject,
         "followup_pending": followup_pending_out,
-        "is_affirmation_response": is_affirmation_response,  # Preserved for run_qwen_generation
+        "is_affirmation_response": is_affirmation_response,
         "agent_response": agent_response,
         "user_query": user_query,
         "image_path": None,
         "processed_image_payload": None,  # Reset image payload for text-only turns
         "query_intent": query_intent if requires_retrieval else None,
         "process_image": False,
-        "routing_trace": trace + [
+        "routing_trace": trace
+        + [
             f"dialogue_mgr: scope={scope} (source={scope_source}) | state={current_state} | retrieval={requires_retrieval} | subject={clinical_subject}"
         ],
     }
-    
+
 
 def run_risk_classification(state: AgentState) -> Dict[str, Any]:
-    """Node 2: Triage risk classification."""
+    """Node 2: Triage risk classification (evaluates user_query only; never OCR text)."""
     logger.info("=== [Node: Risk Classification] ===")
     user_query = state.get("user_query", "")
-    classification = risk_classifier.classify_query(user_query)
-    
+    classification = classify_risk_with_gate(
+        risk_classifier,
+        user_query,
+        clinical_subject=state.get("clinical_subject"),
+        prior_risk_level=state.get("risk_level"),
+    )
+
     return {
         "risk_level": classification.get("risk_level", "LOW"),
-        "risk_metadata": classification
+        "risk_metadata": classification,
     }
 
 
 def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
-    """Node 3: Direct Base64 image payload preparation for Turn 1 visual triage."""
+    """Node 3: Base64 image payload for Turn 1 visual triage."""
     logger.info("=== [Node: Multimodal Processing] ===")
     start_time = time.perf_counter()
-    
+
     # Strictly check process_image authorization flag from Dialogue Manager
     if not state.get("process_image", False):
         logger.info("⏩ Skipping image preprocessing (Turn 2+ or text-only turn).")
-        return {"processed_image_payload": None, "image_proc_latency_ms": 0.0}
+        return {
+            "processed_image_payload": None,
+            "image_proc_latency_ms": 0.0,
+        }
 
     image_path = state.get("image_path")
     if not image_path or not Path(image_path).exists():
@@ -325,9 +355,9 @@ def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
             "dialog_state": "blocked",
             "processed_image_payload": None,
             "agent_response": "I couldn't locate the attached image file. Please re-upload a valid medical image.",
-            "image_proc_latency_ms": elapsed_ms
+            "image_proc_latency_ms": elapsed_ms,
         }
-        
+
     try:
         proc_result = image_processor.process(image_path)
         image_payload = proc_result.image_base64 if proc_result else None
@@ -335,14 +365,16 @@ def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
         if not image_payload or not str(image_payload).strip():
             raise ValueError("Image processor returned an empty payload.")
 
+
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         logger.info("⏱️ Image Preprocessing Complete | Latency: %.2f ms", elapsed_ms)
 
         return {
             "image_path": image_path,
             "processed_image_payload": image_payload,
-            "image_proc_latency_ms": elapsed_ms
+            "image_proc_latency_ms": elapsed_ms,
         }
+        
     except Exception as e:
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
         logger.error("❌ Image preprocessing failed after %.2f ms: %s", elapsed_ms, e)
@@ -351,44 +383,15 @@ def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
             "dialog_state": "blocked",
             "processed_image_payload": None,
             "agent_response": "I couldn't process the attached image. Please re-upload a supported image file.",
-            "image_proc_latency_ms": elapsed_ms
+            "image_proc_latency_ms": elapsed_ms,
         }
 
 
 def run_visual_subject_extraction(state: AgentState) -> Dict[str, Any]:
-    """Extract a tentative visual subject before clinical retrieval (Stage 1 Pass).
-
-    This node executes a lightweight, fast visual inspection pass (num_predict=128)
-    using the Qwen Vision model to identify key visual features from uploaded images.
-    It operates under strict safety guardrails:
-    1. Describes visible features using 1-3 words of observational language.
-    2. Explicitly avoids confirming diagnostic labels or inferring diseases.
-    3. Confidently non-medical images set `image_validation_status="non_medical"`, 
-       halt retrieval (`requires_retrieval=False`), and prepare a guidance response.
-    4. Uncertain/low-confidence images set `image_validation_status="uncertain"` 
-       and preserve text-based fallback retrieval.
-
-    Args:
-        state (AgentState): The active LangGraph workflow state containing:
-            - requires_retrieval (bool): Authorization flag for evidence grounding.
-            - dialog_state (str): Current FSM state (must be "multimodal_triage").
-            - processed_image_payload (str): Base64-encoded image string.
-
-    Returns:
-        Dict[str, Any]: State update dictionary containing:
-            - tentative_subject (Optional[str]): Cleaned observational term or None.
-            - subject_confidence (Optional[str]): "high", "medium", or "low".
-            - clinical_subject (Optional[str]): Preserved subject key for vector search.
-            - image_validation_status (Optional[str]): "medical", "non_medical", or "uncertain".
-            - requires_retrieval (bool): Updated retrieval flag.
-            - agent_response (Optional[str]): Prepared guidance response for non-medical images.
-            - visual_extraction_latency_ms (float): Execution duration in milliseconds.
-    """
+    """Extract a tentative visual subject before clinical retrieval (Stage 1 Pass)."""
     logger.info("=== [Node: Visual Subject Extraction (Stage 1)] ===")
 
-    # ------------------------------------------------------------------
     # 1. Guard Clause: Skip visual extraction if conditions are not met
-    # ------------------------------------------------------------------
     if (
         state.get("dialog_state") != "multimodal_triage"
         or not state.get("processed_image_payload")
@@ -396,7 +399,6 @@ def run_visual_subject_extraction(state: AgentState) -> Dict[str, Any]:
         logger.info("⏩ Skipping visual subject extraction (non-guidance turn or missing payload).")
         return {}
 
-    # Extract and clean the Base64 image payload (strips 'data:image/...;base64,' prefix if present)
     image_payload = state["processed_image_payload"]
     clean_base64 = (
         str(image_payload).split("base64,", 1)[-1]
@@ -404,9 +406,6 @@ def run_visual_subject_extraction(state: AgentState) -> Dict[str, Any]:
         else str(image_payload)
     )
 
-    # ------------------------------------------------------------------
-    # 2. System & User Prompts (Observational Language & Scope Limits)
-    # ------------------------------------------------------------------
     prompt = """
 Analyze the image cautiously to identify a tentative visible finding
 relevant to the user's clinical question.
@@ -443,8 +442,8 @@ Rules:
         ],
         "think": False,
         "options": {
-            "temperature": 0.1,     # Low temperature for deterministic JSON output
-            "num_predict": 128,     # Low token budget for fast Stage 1 pass (~1.2s)
+            "temperature": 0.1,
+            "num_predict": 128,
         },
         "stream": False,
     }
@@ -452,13 +451,10 @@ Rules:
     start = time.perf_counter()
 
     try:
-        # ------------------------------------------------------------------
-        # 3. Ollama API Chat Post Request with Read Timeout
-        # ------------------------------------------------------------------
         response = requests.post(
             "http://localhost:11434/api/chat",
             json=payload,
-            timeout=(10, 60),  # (connect_timeout=10s, read_timeout=60s)
+            timeout=(10, 60),
         )
         response.raise_for_status()
 
@@ -466,10 +462,6 @@ Rules:
         if not raw:
             raise ValueError("Empty response from visual model.")
 
-        # ------------------------------------------------------------------
-        # 4. Dual-Stage Resilient JSON Parsing
-        # ------------------------------------------------------------------
-        # Pass 1: Clean out Markdown code fences (e.g., ```json ... ```)
         cleaned = re.sub(
             r"\A```(?:json)?\s*|\s*```\Z",
             "",
@@ -480,7 +472,6 @@ Rules:
         try:
             parsed = json.loads(cleaned)
         except json.JSONDecodeError:
-            # Pass 2: Fallback regex to extract JSON object embedded in conversational text
             match = re.search(r"\{[\s\S]*\}", cleaned)
             if not match:
                 raise ValueError("No valid JSON object structure found in model output.")
@@ -489,9 +480,6 @@ Rules:
         if not isinstance(parsed, dict):
             raise ValueError("Parsed model response is not a valid JSON dictionary.")
 
-        # ------------------------------------------------------------------
-        # 5. Extract & Normalize Subject & Confidence Values
-        # ------------------------------------------------------------------
         subject = parsed.get("tentative_subject")
         confidence = str(parsed.get("confidence", "low")).lower().strip()
 
@@ -504,19 +492,16 @@ Rules:
         subject = subject.strip().lower()
         latency_ms = (time.perf_counter() - start) * 1000
 
-        # ------------------------------------------------------------------
-        # 6. Structured Visual Triage & Scope Boundary Normalization
-        # ------------------------------------------------------------------
         # Case A: Confidently Non-Medical Image
         if subject in {"non_medical", "non-medical", "not_medical"}:
             logger.info("🚫 Confident non-medical image detected. Halting retrieval.")
-            
+
             non_medical_refusal = (
                 "The uploaded image doesn't appear to show a health-related subject that I can assess clinically. "
                 "Please upload a relevant medical image, such as a skin concern or visible injury, so I can assist with cautious observations.\n\n"
                 "You can also ask a general medical question without an image."
             )
-            
+
             return {
                 "tentative_subject": None,
                 "subject_confidence": "low",
@@ -563,10 +548,8 @@ Rules:
         AttributeError,
     ) as err:
         latency_ms = (time.perf_counter() - start) * 1000
-
         logger.warning("⚠️ Visual extraction failed safely: %s", err)
 
-        # Defensive Fallback: Treat errors as uncertain, preserving text retrieval
         return {
             "tentative_subject": None,
             "subject_confidence": "low",
@@ -575,16 +558,16 @@ Rules:
             "requires_retrieval": state.get("requires_retrieval", True),
             "visual_extraction_latency_ms": latency_ms,
         }
-        
+
+
 def run_vector_search(state: AgentState) -> Dict[str, Any]:
     """
-    Node 4: Contextual Vector Search.
-    Executes ONLY when requires_retrieval == True.
-    Uses resolve_query_intent() and build_local_query() to construct vector search strings.
+    Node 4: Contextual Vector Search + Evidence Validation.
+    Executes ONLY when requires_retrieval == True (uses user_query/clinical_subject only).
     """
     logger.info("=== [Node: Local Vector Retrieval] ===")
     start_time = time.perf_counter()
-    
+
     if not state.get("requires_retrieval", False):
         logger.info("ℹ️ requires_retrieval is False. Bypassing vector retrieval.")
         return {
@@ -592,7 +575,8 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
             "context_sources": [],
             "top_retrieval_distance": 0.0,
             "retrieval_query": None,
-            "vector_search_latency_ms": 0.0
+            "evidence_note": None,
+            "vector_search_latency_ms": 0.0,
         }
 
     user_query = state.get("user_query", "").strip()
@@ -607,36 +591,59 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
     # 2. Build local query optimized for BGE embedding similarity (d <= 0.55)
     search_query = build_local_query(intent)
     logger.info("Targeted Local RAG query: '%s'", search_query)
-    
+
     search_results = []
     top_distance = 1.0
-    
+    evidence_note = None
+
     try:
-        # Execute hybrid search with strict distance score ceiling (d <= 0.55)
-        search_results = vector_store.hybrid_search(query=search_query, k=3, score_threshold=0.55) or []
-        
+        # Fetch k=8 candidates so intent-matched chunks beyond rank 3 can be promoted
+        search_results = (
+            vector_store.hybrid_search(query=search_query, k=8, score_threshold=0.55)
+            or []
+        )
+        kept, status, reason = validate_evidence(search_results, intent)
+
+        if (
+            EVIDENCE_FILTER_ENABLED
+            and str(state.get("risk_level", "")).upper() != "EMERGENCY"
+        ):
+            search_results = kept
+            evidence_note = reason if status == "PARTIAL" else None
+
+        search_results = search_results[:3]
+
         if search_results:
             top_distance = float(search_results[0].metadata.get("score", 0.35))
             logger.info("📊 Top candidate match distance score: %.4f", top_distance)
         else:
-            logger.info("ℹ️ Zero candidates cleared the d <= 0.55 score threshold.")
+            logger.info("ℹ️ Zero candidates cleared retrieval/evidence validation.")
 
     except Exception as e:
         logger.exception("❌ Local vector search execution failed: %s", e)
 
     retrieved_chunks = [doc.page_content for doc in search_results]
-    sources = list(dict.fromkeys(doc.metadata.get("source", "verified_doc") for doc in search_results))
+    sources = list(
+        dict.fromkeys(
+            doc.metadata.get("source", "verified_doc") for doc in search_results
+        )
+    )
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000
-    logger.info("⏱️ Vector Retrieval Complete | Latency: %.2f ms | Retained Chunks: %d", elapsed_ms, len(retrieved_chunks))
-    
+    logger.info(
+        "⏱️ Vector Retrieval Complete | Latency: %.2f ms | Retained Chunks: %d",
+        elapsed_ms,
+        len(retrieved_chunks),
+    )
+
     return {
         "intent": intent,
         "retrieved_context": retrieved_chunks,
         "context_sources": sources,
         "retrieval_query": search_query,
         "top_retrieval_distance": top_distance,
-        "vector_search_latency_ms": elapsed_ms
+        "evidence_note": evidence_note,
+        "vector_search_latency_ms": elapsed_ms,
     }
 
 
@@ -969,36 +976,20 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
     """
     logger.info("=== [Node: MediQwen Response Generation] ===")
 
-    # -------------------------------------------------------------
     # 1. Extract & Normalize State Parameters
-    # -------------------------------------------------------------
     user_query = state.get("user_query", "").strip()
-
     retrieved_context = state.get("retrieved_context", []) or []
-
-    dialog_state = str(
-        state.get("dialog_state", "chat")
-    ).lower().strip()
-
-    requires_retrieval = bool(
-        state.get("requires_retrieval", False)
-    )
-
-    risk_tier = str(
-        state.get("risk_level", "LOW")
-    ).upper().strip()
-
+    dialog_state = str(state.get("dialog_state", "chat")).lower().strip()
+    requires_retrieval = bool(state.get("requires_retrieval", False))
+    risk_tier = str(state.get("risk_level", "LOW")).upper().strip()
+    
     # Safely create a shallow copy to prevent dictionary mutation across graph nodes
     risk_metadata = dict(state.get("risk_metadata", {}) or {}).copy()
-
     image_payload = state.get("processed_image_payload")
-
     clinical_subject = state.get("clinical_subject")
-
     subject_str = clinical_subject if clinical_subject else "Unspecified"
     
     # Short-Circuit for Authoritative Pre-Populated Responses
-    # -------------------------------------------------------------
     prepopulated_response = state.get("agent_response")
     is_affirmation = state.get("is_affirmation_response", False)
     is_non_medical_image = state.get("image_validation_status") == "non_medical"
@@ -1016,9 +1007,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
         }
         
 
-    # -------------------------------------------------------------
     # 2. Defensive Evidence Invariant
-    # -------------------------------------------------------------
     if requires_retrieval and not retrieved_context:
         logger.error(
             "❌ No approved clinical context | risk=%s",
@@ -1054,9 +1043,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             "generation_latency_ms": 0.0,
         }
 
-    # -------------------------------------------------------------
     # 3. Base64 Image Preparation
-    # -------------------------------------------------------------
     clean_base64 = None
     if image_payload:
         raw_payload = str(image_payload)
@@ -1066,9 +1053,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             else raw_payload
         )
 
-    # -------------------------------------------------------------
     # 4. Base System Identity
-    # -------------------------------------------------------------
     base_system_prompt = """
 You are MediQwen, an evidence-grounded clinical AI assistant.
 
@@ -1077,10 +1062,7 @@ Your role is to assist with health-related questions and clinical information.
 System safety, risk classification, routing decisions, and guardrails are authoritative.
 """.strip()
 
-    # -------------------------------------------------------------
     # 5. Dynamic Skill Selection
-    # Hierarchy: CHAT -> MULTIMODAL_TRIAGE -> EVIDENCE_SYNTHESIS -> CLINICAL_TRIAGE
-    # -------------------------------------------------------------
     active_skill_prompt = ""
 
     if dialog_state == "chat":
@@ -1089,12 +1071,12 @@ System safety, risk classification, routing decisions, and guardrails are author
         active_skill_prompt = load_skill("multimodal_triage")
     elif requires_retrieval:
         active_skill_prompt = load_skill("evidence_synthesis")
+        if state.get("evidence_note"):
+            active_skill_prompt += f"\n\nEVIDENCE GAP: {state['evidence_note']}"
     elif dialog_state == "clinical":
         active_skill_prompt = load_skill("clinical_triage")
 
-    # -------------------------------------------------------------
     # 6. Format Retrieved Evidence
-    # -------------------------------------------------------------
     context_str = ""
     if retrieved_context:
         formatted_docs = "\n\n".join(
@@ -1111,9 +1093,7 @@ System safety, risk classification, routing decisions, and guardrails are author
             f"{formatted_docs}"
         )
 
-    # -------------------------------------------------------------
     # 7. Assemble System Instruction (Strict Trust Boundary)
-    # -------------------------------------------------------------
     system_instruction = base_system_prompt
 
     if active_skill_prompt:
@@ -1131,7 +1111,6 @@ System safety, risk classification, routing decisions, and guardrails are author
             f"{context_str}"
         )
 
-    # -------------------------------------------------------------
     # 8. Build Ollama Chat Payload
     # Allow larger output buffers for visual triage and emergency escalations
     max_tokens = 768 if (dialog_state == "multimodal_triage" or risk_tier == "EMERGENCY") else 512
@@ -1151,15 +1130,11 @@ System safety, risk classification, routing decisions, and guardrails are author
         "stream": False,
     }
 
-    # -------------------------------------------------------------
     # 9. Attach Image Payload for Multimodal Triage
-    # -------------------------------------------------------------
     if clean_base64 and dialog_state == "multimodal_triage":
         payload["messages"][1]["images"] = [clean_base64]
 
-    # -------------------------------------------------------------
     # 10. Execute Ollama /api/chat Request
-    # -------------------------------------------------------------
     generation_start = time.perf_counter()
 
     try:

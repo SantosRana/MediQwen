@@ -16,6 +16,7 @@ EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
 
 # Safety Controls
 ENABLE_SAFETY_CHECKS = True
+EVIDENCE_FILTER_ENABLED: bool = False
 
 # Regex Search Tokens & Filler Normalizers
 TOKEN_REGEX = re.compile(r"\b\w+\b")
