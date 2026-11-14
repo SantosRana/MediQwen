@@ -32,7 +32,7 @@ Flow
 import logging
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -45,6 +45,9 @@ logger = logging.getLogger("mediqwen_risk_classifier")
 
 RISK_CONFIDENCE_THRESHOLD = 0.50
 RISK_MARGIN_THRESHOLD = 0.05
+
+# Inside the uncertain zone, a margin below this counts as a semantic near-tie and the more severe candidate is taken
+NEAR_TIE_MARGIN = 0.015
 
 RISK_LEVELS = ("EMERGENCY", "HIGH", "MEDIUM", "LOW", "EDUCATIONAL")
 
@@ -64,6 +67,9 @@ RISK_PROTOTYPES = {
         "A person has swallowed a poisonous substance.",
         "Someone has taken a dangerous medication overdose.",
         "A person is experiencing severe uncontrolled bleeding.",
+        "I have severe chest pain spreading to my arm and jaw.",
+        "Someone is choking and cannot breathe.",
+        "A person is having a seizure that has not stopped.",
     ],
     "HIGH": [
         "A person is coughing up blood.",
@@ -71,6 +77,9 @@ RISK_PROTOTYPES = {
         "A person has a high fever with worsening symptoms.",
         "Someone is experiencing severe pain.",
         "A person's symptoms are rapidly worsening.",
+        "A person has black or bloody stools.",
+        "A person has a fever that will not come down with medication.",
+        "I have severe pain that is not relieved by painkillers.",
     ],
     "MEDIUM": [
         "A person has a persistent cough.",
@@ -78,6 +87,9 @@ RISK_PROTOTYPES = {
         "A person has recurring headaches.",
         "Someone has moderate abdominal discomfort.",
         "A person has a localized skin rash.",
+        "I have had a sore throat and cough for over a week.",
+        "A person has ongoing stomach pain after meals.",
+        "Someone has a rash that has lasted several days.",
     ],
     "LOW": [
         "A person has a mild occasional cough.",
@@ -85,6 +97,9 @@ RISK_PROTOTYPES = {
         "A person has a mild headache.",
         "Someone has a small uncomplicated skin rash.",
         "A person wants advice about routine health maintenance.",
+        "I have a slightly runny nose and a mild sore throat.",
+        "A person has minor muscle soreness after exercise.",
+        "Someone has a mild, occasional upset stomach.",
     ],
     "EDUCATIONAL": [
         "What causes a heart attack?",
@@ -94,6 +109,9 @@ RISK_PROTOTYPES = {
         "What are the common causes of headaches?",
         "Explain the difference between viral and bacterial infections.",
         "What are the treatment options for hypertension?",
+        "What are the warning signs of a heart attack?",
+        "How is type 2 diabetes diagnosed?",
+        "What is the difference between a cold and the flu?",
     ],
 }
 
@@ -118,7 +136,7 @@ _EMERGENCY_PATTERNS = tuple(
         r"\b(having|experiencing)\b.{0,20}\b(heart attack|stroke|seizure|anaphyla\w+)\b",
         r"\b(seizing|convulsing)\b",
         r"\b(face|facial)\s+(is\s+)?droop\w*|\bslurred speech\b",
-        r"\bsudden\s+(weakness|numbness)\b.{0,30}\b(one side|face|arm|leg)\b",
+        r"\bsudden\s+(?:weakness|numbness)\b.{0,50}\b(?:one side|right side|left side|face|arm|leg|body)\b",
         # Poisoning / overdose
         r"\boverdos(e|ed|ing)\b|\btook too (many|much)\b",
         r"\b(swallowed|ingested|drank|ate)\b.{0,40}"
@@ -169,8 +187,9 @@ _FIRST_PERSON_OR_BYSTANDER = re.compile(
 )
 
 _WORSENING = re.compile(
-    r"\b(getting worse|gotten worse|got worse|worsen\w*|much worse|worse than|"
-    r"spreading|not (?:improving|getting better|going away)|"
+    r"\b(getting worse(?!\s+(?:at|in|during|when|after|with)\b)|"
+    r"gotten worse|got worse|worsen\w*|much worse|worse than|"
+    r"spreading(?!\s+slowly)|not (?:improving|getting better|going away)|"
     r"more (?:severe|painful|intense))\b",
     re.IGNORECASE,
 )
@@ -304,24 +323,45 @@ def _best_clinical_level(scores: Dict[str, float]) -> str:
     return max(clinical, key=clinical.get) if clinical else "LOW"
 
 
-def _fallback_level(bge: Dict[str, Any], active_concern: bool) -> str:
+def _fallback_level(
+    bge: Dict[str, Any],
+    active_concern: bool,
+    *,
+    worsening: bool = False,
+) -> Tuple[str, str]:
     """
-    Conservative choice when BGE is uncertain.
+    Resolve an uncertain BGE result. Returns (level, fallback_reason).
 
-    - No active concern and EDUCATIONAL is a top-two candidate: EDUCATIONAL
-      (matches the definition: no current personal health concern).
-    - Otherwise: the MORE severe of the top-two clinical candidates, because
-      under uncertainty we prefer to over-triage rather than under-triage.
+    - No active concern and EDUCATIONAL in the top two  -> EDUCATIONAL
+    - EMERGENCY never wins on a near-tie; it counts as HIGH
+    - Worsening with an active concern, or a near-tie   -> more severe candidate
+    - Otherwise                                         -> BGE's top clinical candidate
     """
-    top = [bge["best_risk"], bge["second_risk"]]
+    ranked = sorted(bge.get("scores", {}).items(), key=lambda x: x[1], reverse=True)
+    top = [label for label, _ in ranked[:2]] or [bge["best_risk"]]
+    margin = float(bge.get("margin", 0.0))
 
     if not active_concern and "EDUCATIONAL" in top:
-        return "EDUCATIONAL"
+        return "EDUCATIONAL", "educational_no_concern"
 
-    clinical = [r for r in top if r in _SEVERITY]
-    return max(clinical, key=_SEVERITY.get) if clinical else "LOW"
+    clinical = ["HIGH" if r == "EMERGENCY" else r for r in top if r in _SEVERITY]
+    if not clinical:
+        return "MEDIUM", "no_clinical_candidate"
 
+    primary = clinical[0]
+    highest = max(clinical, key=_SEVERITY.get)
 
+    if top[0] == "EDUCATIONAL":
+        return highest, "educational_bypassed_for_clinical_concern"
+    if worsening and active_concern:
+        return highest, "worsening_signal"
+    if "EMERGENCY" in top:
+        return "HIGH", "emergency_candidate_capped"
+    if margin < NEAR_TIE_MARGIN:
+        return highest, "near_tie_more_severe"
+    return primary, "primary_candidate_retained"
+
+    
 def _build_result(
     bge: Dict[str, Any],
     level: str,
@@ -370,16 +410,16 @@ def classify_risk_with_gate(
     """
     bge = classifier.classify_risk(query)
     q = _normalize(query)
-
+ 
     if not q:
         return _build_result(
             bge, "EDUCATIONAL", "DETERMINISTIC_FALLBACK", "FALLBACK_ROUTED", {}
         )
-
+ 
     followup = bool(clinical_subject and _FOLLOWUP.search(q))
     worsening = bool(_WORSENING.search(q))
     personal = bool(_PERSONAL_CONCERN.search(q))
-
+ 
     signals = {
         "educational_frame": bool(_EDUCATIONAL_FRAME.search(q)),
         "personal_concern": personal,
@@ -390,7 +430,12 @@ def classify_risk_with_gate(
         "active_concern": personal or (worsening and followup),
     }
     active_concern = signals["active_concern"]
-
+ 
+    # A follow-up ("this", "it") to a HIGH/EMERGENCY turn: the bare query tells
+    # BGE nothing about what "this" is, so it must not drop below HIGH.
+    history_hold = bool(followup and prior_risk_level in ("HIGH", "EMERGENCY"))
+    signals["history_hold"] = history_hold
+ 
     # 1. Deterministic emergency rule. Never overridden by BGE.
     rule_hit = check_emergency_rule(q)
     if rule_hit:
@@ -403,25 +448,27 @@ def classify_risk_with_gate(
             bge, "EMERGENCY", "EMERGENCY_RULE", "HIGH_CONFIDENCE",
             signals, matched_rule=rule_hit,
         )
-
+ 
     # 2. Educational intent: serious topic != serious situation.
-    if signals["educational_frame"] and not active_concern:
+    if signals["educational_frame"] and not active_concern and not history_hold:
         return _build_result(
             bge, "EDUCATIONAL", "CONTEXT", "CONTEXT_RESOLVED", signals
         )
-
+ 
     # 3-5. Base level.
     is_confident = (
         bge["best_score"] >= RISK_CONFIDENCE_THRESHOLD
         and bge["margin"] >= RISK_MARGIN_THRESHOLD
     )
-
+ 
+    tiebreak_raised = False
+ 
     if is_confident:
         level, source, decision = bge["best_risk"], "BGE", "HIGH_CONFIDENCE"
         if level == "EDUCATIONAL" and active_concern:
             level = _best_clinical_level(bge["scores"])
             source, decision = "CONTEXT", "CONTEXT_RESOLVED"
-
+ 
     elif prior_risk_level in RISK_LEVELS and followup:
         level, source, decision = prior_risk_level, "CONTEXT", "CONTEXT_RESOLVED"
         # A follow-up never inherits EMERGENCY; only a fresh indicator can.
@@ -429,26 +476,32 @@ def classify_risk_with_gate(
             level = "HIGH"
         if level == "EDUCATIONAL" and active_concern:
             level = "LOW"
-
+ 
     else:
-        level = _fallback_level(bge, active_concern)
+        level, fallback_reason = _fallback_level(
+            bge, active_concern, worsening=worsening
+        )
         source, decision = "DETERMINISTIC_FALLBACK", "FALLBACK_ROUTED"
+        # The "more severe of the top two" tie-break already moved the level up
+        # one step; worsening must not move it up a second time.
+        tiebreak_raised = (
+            bge["best_risk"] in _SEVERITY
+            and _SEVERITY.get(level, 0) > _SEVERITY[bge["best_risk"]]
+        )
+        signals["tiebreak_raised"] = tiebreak_raised
+        signals["fallback_reason"] = fallback_reason
 
     # 6. Worsening escalation. Capped at HIGH by construction.
     escalated_from = None
-    if worsening and active_concern and level in ("LOW", "MEDIUM"):
+    if worsening and active_concern and not tiebreak_raised and level in ("LOW", "MEDIUM"):
         escalated_from = level
         level = "MEDIUM" if level == "LOW" else "HIGH"
 
     # 7. History floor for follow-ups to a HIGH/EMERGENCY turn.
-    if (
-        followup
-        and active_concern
-        and prior_risk_level in ("HIGH", "EMERGENCY")
-        and _SEVERITY.get(level, 0) < _SEVERITY["HIGH"]
-    ):
+    if history_hold and _SEVERITY.get(level, 0) < _SEVERITY["HIGH"]:
         escalated_from = escalated_from or level
         level = "HIGH"
+        source, decision = "CONTEXT", "CONTEXT_RESOLVED"
 
     return _build_result(
         bge, level, source, decision, signals, escalated_from=escalated_from
