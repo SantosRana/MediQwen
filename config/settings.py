@@ -80,13 +80,14 @@ CONTINUATION_PATTERNS = [
 
 # Trusted Web Domain Scoring for Fallback Search
 TRUSTED_WEB_SOURCES = {
-    "who.int": {"name": "WHO", "score": 10},
     "nhs.uk": {"name": "NHS", "score": 10},
+    "who.int": {"name": "WHO", "score": 10},
+    "medlineplus.gov": {"name": "MedlinePlus (NIH)", "score": 10},
+    "cdc.gov": {"name": "CDC", "score": 10},
+    "ods.od.nih.gov": {"name": "NIH Office of Dietary Supplements", "score": 10},
+    "nutrition.gov": {"name": "USDA Nutrition.gov", "score": 9},
     "mayoclinic.org": {"name": "Mayo Clinic", "score": 9},
-    "hsph.harvard.edu": {"name": "Harvard Nutrition", "score": 9},
-    "healthline.com": {"name": "Healthline", "score": 8},
-    "webmd.com": {"name": "WebMD", "score": 8},
-    "eatright.org": {"name": "Academy of Nutrition", "score": 8},
+    "hsph.harvard.edu": {"name": "Harvard T.H. Chan School of Public Health", "score": 9},
 }
 
 # Regex subject extractor with dynamic term fallback for multimodal turns

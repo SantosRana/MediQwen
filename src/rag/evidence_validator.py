@@ -29,34 +29,51 @@ logger = logging.getLogger("mediqwen_evidence")
 SUFFICIENT, PARTIAL, INSUFFICIENT = "SUFFICIENT", "PARTIAL", "INSUFFICIENT"
 
 _INTENT_HEADERS = {
-    "treatment": (
-        "treatment",
-        "management",
-        "self-care",
-        "self care",
-        "home care",
-        "home remed",
-        "therap",
-        "relief",
-        "what to do",
+    "overview": (
+        "overview", "key facts", "what is",
+        "definition", "introduction", "about",
     ),
-    "causes": ("cause", "trigger", "etiolog"),
-    "symptoms": ("symptom", "sign", "clinical presentation", "presentation"),
-    "diagnosis": ("diagnos", "testing", "tests", "evaluation", "assessment"),
-    "prevention": ("prevent", "risk reduction"),
-    "complications": ("complication",),
-    "side_effects": ("side effect", "adverse"),
-    "risks": ("risk factor", "risks"),
-    "guidelines": ("guideline", "recommendation"),
+    "treatment": (
+        "treatment", "management", "home care",
+        "home remed", "therap", "relief",
+        "what to do", "pharmacist", "managing",
+    ),
+    "causes": (
+        "cause", "trigger", "etiolog",
+        "transmission", "risk factor", "why",
+    ),
+    "symptoms": (
+        "symptom", "sign", "clinical presentation",
+        "presentation", "what to look for",
+    ),
+    "diagnosis": (
+        "diagnos", "testing", "tests",
+        "evaluation", "assessment",
+    ),
+    "prevention": (
+        "prevent", "risk reduction", "self care",
+        "self-care", "lifestyle", "vaccin",
+    ),
+    "complications": (
+        "complication", "sequela",
+        "long-term effect", "long term effect",
+    ),
+    "prognosis": (
+        "outlook", "duration", "prognos", "recovery",
+    ),
+    "side_effects": (
+        "side effect", "adverse",
+    ),
+    "risks": (
+        "risk factor", "risks",
+    ),
+    "guidelines": (
+        "guideline", "recommendation",
+    ),
     "urgency": (
-        "when to",
-        "seek",
-        "see a doctor",
-        "warning",
-        "red flag",
-        "emergency",
-        "urgent",
-        "first aid",
+        "when to", "seek", "see a doctor",
+        "warning", "red flag", "emergency",
+        "urgent", "first aid",
     ),
 }
 
@@ -85,25 +102,30 @@ def validate_evidence(
         return [], INSUFFICIENT, "no_candidates"
 
     wanted = list(getattr(intent, "intents", None) or [])
+    if not wanted:
+        wanted = ["overview"]  # no explicit intent -> definition-style question
     topic = getattr(intent, "subject", None) or _extract_standalone_topic(intent) or ""
     want = _content_tokens(topic)
 
     items = []  # (doc, subject_rank, intents matched by section_header)
     for doc in docs:
         meta = getattr(doc, "metadata", None) or {}
-        named = _content_tokens(f"{meta.get('condition', '')} {meta.get('title', '')}")
+        condition = meta.get("condition", "")
+        title = meta.get("title", "")
+        header = meta.get("section_header", "") or ""
+        named = _content_tokens(f"{condition} {title} {header}")
+        body_tokens = _content_tokens(getattr(doc, "page_content", ""))
 
         if not want:
             rank = 1
         elif want <= named:
             rank = 2
-        elif (want & named) or (want <= _content_tokens(getattr(doc, "page_content", ""))):
+        elif (want & named) or (want <= body_tokens):
             rank = 1
         else:
             rank = 0
 
         if rank:
-            header = meta.get("section_header", "") or ""
             matched = {
                 i for i in wanted if i in _HEADER_RX and _HEADER_RX[i].search(header)
             }
@@ -112,9 +134,18 @@ def validate_evidence(
     if not items:
         return [], INSUFFICIENT, "subject_mismatch"
 
-    # Best chunk for each requested intent first, then remaining by (subject rank, intent hits)
-    order = sorted(range(len(items)), key=lambda n: (-items[n][1], -len(items[n][2])))
+    def _is_filler(idx: int) -> bool:
+        hdr = (getattr(items[idx][0], "metadata", None) or {}).get("section_header", "")
+        hdr = hdr.strip().lower()
+        return hdr == "notes" or (hdr == "overview" and "overview" not in wanted)
+
+    # Best chunk for each requested intent first, then remaining by (subject rank, intent hits, non-filler)
+    order = sorted(
+        range(len(items)),
+        key=lambda n: (-items[n][1], -len(items[n][2]), _is_filler(n)),
+    )
     picked: List[int] = []
+    
     for name in wanted:
         n = next((n for n in order if name in items[n][2] and n not in picked), None)
         if n is not None:

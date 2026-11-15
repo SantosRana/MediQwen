@@ -19,7 +19,7 @@ from config.settings import (
     CHROMA_COLLECTION_NAME,
     EMBEDDING_MODEL
 )
-from models.embeddings import initialize_embeddings, normalize_vectors
+from models.embeddings import get_shared_embeddings, normalize_vectors
 from dataclasses import asdict
 from rag.knowledge_base import MedicalChunk
 
@@ -95,7 +95,7 @@ def transform_kb_chunks_to_docs(kb_chunks: List[MedicalChunk]) -> List[Dict]:
 class MedicalVectorStore:
     """Manages ChromaDB vector store and in-memory BM25 index for true hybrid medical retrieval."""
 
-    def __init__(self):
+    def __init__(self, embeddings: Optional[Any]=None):
         self.persist_dir = CHROMA_PERSIST_DIR
         self.collection_name = CHROMA_COLLECTION_NAME
         self.embedding_model = EMBEDDING_MODEL
@@ -103,9 +103,7 @@ class MedicalVectorStore:
         logger.info(f"Initializing Persistent ChromaDB client at: {self.persist_dir}")
         self.client = chromadb.PersistentClient(path=self.persist_dir)
 
-        base_embeddings = initialize_embeddings(self.embedding_model)
-        self._apply_custom_normalization(base_embeddings)
-        self.embeddings = base_embeddings
+        self.embeddings = embeddings if embeddings is not None else get_shared_embeddings(self.embedding_model)
 
         self.vectorstore = None
         self._reset_bm25()
@@ -113,23 +111,6 @@ class MedicalVectorStore:
         self._init_collection()
         self._rebuild_bm25_index()
 
-    def _apply_custom_normalization(self, embeddings_obj):
-        """Intercepts and applies custom L2 NumPy vector normalization."""
-        original_embed_documents = embeddings_obj.embed_documents
-        original_embed_query = embeddings_obj.embed_query
-
-        def custom_embed_documents(texts: List[str]) -> List[List[float]]:
-            raw_vecs = original_embed_documents(texts)
-            norm_vecs = normalize_vectors(np.array(raw_vecs))
-            return norm_vecs.tolist()
-
-        def custom_embed_query(text: str) -> List[float]:
-            raw_vec = original_embed_query(text)
-            norm_vec = normalize_vectors(np.array(raw_vec))
-            return norm_vec.tolist()
-
-        object.__setattr__(embeddings_obj, "embed_documents", custom_embed_documents)
-        object.__setattr__(embeddings_obj, "embed_query", custom_embed_query)
 
     def _init_collection(self):
         """Initializes the LangChain Chroma wrapper layer."""
@@ -160,6 +141,7 @@ class MedicalVectorStore:
         fields = [
             content,
             metadata.get("condition", ""),
+            metadata.get("aliases", ""),
             metadata.get("category", ""),
             metadata.get("section_header", ""),
             metadata.get("title", ""),

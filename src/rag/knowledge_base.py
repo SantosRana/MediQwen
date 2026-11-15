@@ -41,6 +41,7 @@ class MedicalKnowledgeBaseBuilder:
         min_chunk_chars: int = 80,
         max_chunk_chars: int = 1800,
         chunk_overlap: int = 150,
+        skip_headers: Optional[Set[str]] = None,
     ) -> None:
         # Constructor Validation
         if min_chunk_chars <= 0:
@@ -60,6 +61,10 @@ class MedicalKnowledgeBaseBuilder:
         self.min_chunk_chars = min_chunk_chars
         self.max_chunk_chars = max_chunk_chars
         self.chunk_overlap = chunk_overlap
+        self.skip_headers = {
+            self._slug(h)
+            for h in (skip_headers if skip_headers is not None else {"notes"})
+        }
         self.chunks: List[MedicalChunk] = []
         self._source_chunk_ids: Dict[str, Set[str]] = {}
 
@@ -299,6 +304,15 @@ class MedicalKnowledgeBaseBuilder:
 
             heading_match = self.HEADING_RE.match(raw_section_text)
             section_header = heading_match.group(1).strip() if heading_match else "Overview"
+            if self._slug(section_header) in self.skip_headers:
+                continue
+
+            # Optional cleanup: strip duplicate first heading line since context_prefix injects it
+            if heading_match:
+                raw_section_text = raw_section_text[heading_match.end():].strip()
+                if not raw_section_text:
+                    continue
+                
             occurrence_key = self._slug(section_header)
             heading_occurrences[occurrence_key] = heading_occurrences.get(occurrence_key, 0) + 1
 

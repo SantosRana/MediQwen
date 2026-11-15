@@ -7,17 +7,18 @@ import json
 import requests
 import re
 import time
-from urllib.parse import urlparse
 import hashlib
+from langchain_core.documents import Document
 
 
 # Framework Imports
+from models.embeddings import get_shared_embeddings
 from agent.skills_loader import load_skill
 from agent.state import AgentState
 from safety.risk_classifier import RiskClassifier, classify_risk_with_gate
 from safety.guardrails import Guardrails
 from safety.scope_classifier import BGEScopeClassifier, classify_scope_with_gate
-from rag.vector_store import MedicalVectorStore, vector_store
+from rag.vector_store import MedicalVectorStore
 from rag.evidence_validator import validate_evidence, SUFFICIENT, PARTIAL, INSUFFICIENT
 from tools.web_scraper import MedicalWebScraper
 from config.settings import *
@@ -28,12 +29,14 @@ from preprocessing.image_processor import MedicalImageProcessor
 logger = logging.getLogger("medigemma_nodes")
 
 # --- Initialize Core Components Once (Saves Memory & Inits Database) ---
-risk_classifier = RiskClassifier(embeddings=vector_store.embeddings)
+shared_embeddings = get_shared_embeddings(EMBEDDING_MODEL)
+
+vector_store = MedicalVectorStore(embeddings=shared_embeddings)
+risk_classifier = RiskClassifier(embeddings=shared_embeddings)
+scope_classifier = BGEScopeClassifier(embeddings=shared_embeddings)
 guardrails = Guardrails()
-scope_classifier = BGEScopeClassifier(embeddings=vector_store.embeddings)
-vector_store = MedicalVectorStore()
-web_scraper = MedicalWebScraper() 
-image_processor = MedicalImageProcessor() 
+web_scraper = MedicalWebScraper()
+image_processor = MedicalImageProcessor()
 
 
 # =======================================================================
@@ -642,281 +645,327 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
         "context_sources": sources,
         "retrieval_query": search_query,
         "top_retrieval_distance": top_distance,
+        "evidence_status": status,
+        "evidence_reason": reason,
         "evidence_note": evidence_note,
         "vector_search_latency_ms": elapsed_ms,
     }
 
-
 def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     """
-    Node 5: Trusted Web Search Fallback Engine.
-    Executes when local retrieval yields zero candidates.
-    Uses build_web_query() and resolve_search_domain() for clean, structured retrieval.
+    Search trusted medical sources, retrieve cached or freshly scraped
+    documents, validate evidence, and prepare context for generation.
+
+    Evidence validation is independent of clinical risk level.
+    Emergency instructions are handled separately by the safety and generation layers.
     """
-    logger.info("=== [Node: Live Web Search Fallback] ===")
-    start_time = time.time()
-
     user_query = state.get("user_query", "").strip()
-    requires_retrieval = state.get("requires_retrieval", False)
     clinical_subject = state.get("clinical_subject")
-    active_graph_risk = state.get("risk_level") or "LOW"
+    risk_level = state.get("risk_level") or "LOW"
 
-    # 1. Intent Gate: Skip web retrieval if retrieval was not authorized by Dialogue Manager
-    if not requires_retrieval:
-        logger.info("⏭️ Web retrieval skipped: requires_retrieval=False.")
+    # ---------------------------------------------------------
+    # 1. Check whether retrieval is required
+    # ---------------------------------------------------------
+    if not state.get("requires_retrieval", False):
         return {
             "retrieved_context": [],
             "context_sources": [],
             "retrieval_query": None,
-            "risk_level": active_graph_risk,
-            "show_risk_badge": False
+            "evidence_status": None,
+            "evidence_reason": "retrieval_not_required",
+            "evidence_note": None,
+            "risk_level": risk_level,
+            "show_risk_badge": False,
         }
 
-    # =============================================================
-    # STEP 2 — INTENT RESOLUTION & QUERY CONSTRUCTION
-    # =============================================================
-    # Reuse intent object from state if available, or resolve fresh
-    intent = state.get("intent") or resolve_query_intent(
-        user_query=user_query,
-        clinical_subject=clinical_subject,
-    )
+    # ---------------------------------------------------------
+    # 2. Resolve query intent & search domain
+    # ---------------------------------------------------------
+    intent = state.get("intent") or state.get("query_intent")
+    if not intent:
+        intent = resolve_query_intent(
+            user_query=user_query,
+            clinical_subject=clinical_subject,
+        )
 
-    # 1. Build web query (Topic + Intent template or relational string)
-    search_target = build_web_query(intent)
-
-    # 2. Safety Fallback: If standalone builder returned "" (topic missing), default to clean_query
-    if not search_target:
-        search_target = intent.clean_query
-
-    # 3. Resolve search domain ('clinical' vs 'nutrition')
+    search_query = build_web_query(intent) or intent.clean_query
     search_domain = resolve_search_domain(intent)
 
-    logger.info("🔍 Scoped Web Target: '%s' | Domain: '%s'", search_target, search_domain)
+    logger.info("🔍 Scoped Web Target: '%s' | Domain: '%s'", search_query, search_domain)
 
-    # Fetch whitelisted target URLs
-    target_urls = web_scraper.fetch_whitelisted_urls(
-        query=search_target, 
-        max_results=4, 
-        domain_type=search_domain
+    # ---------------------------------------------------------
+    # 3. Search & rank trusted URLs by domain authority score
+    # ---------------------------------------------------------
+    urls = web_scraper.fetch_whitelisted_urls(
+        query=search_query,
+        max_results=4,
+        domain_type=search_domain,
     ) or []
 
-    # 4. Domain Authority Scoring & Prioritization
-    def score_url(url: str) -> int:
-        domain = urlparse(url).netloc.replace("www.", "")
-        for trusted_key, info in TRUSTED_WEB_SOURCES.items():
-            if trusted_key in domain:
-                return info["score"]
-        return 0
-
-    target_urls = sorted(target_urls, key=score_url, reverse=True)
-
-    if not target_urls:
-        logger.warning("🌐 No trusted online targets resolved.")
+    if not urls:
         return {
             "retrieved_context": [],
             "context_sources": [],
-            "retrieval_query": search_target,
-            "risk_level": active_graph_risk,
-            "show_risk_badge": False
+            "retrieval_query": search_query,
+            "evidence_status": INSUFFICIENT,
+            "evidence_reason": "no_trusted_urls_found",
+            "evidence_note": "No trusted medical sources were found for this query.",
+            "risk_level": risk_level,
+            "show_risk_badge": search_domain != "nutrition",
         }
 
-    # =============================================================
-    # STEP 5 — SCRAPE, PARSE & CACHE
-    # =============================================================
-    source_chunks_map: Dict[str, List[str]] = {}
-    context_sources = []
+    urls = sorted(
+        urls,
+        key=lambda u: _match_trusted_source(u)["score"],
+        reverse=True,
+    )
 
-    for url in target_urls:
-        logger.info("🌐 Processing trusted URL: %s", url)
+    # ---------------------------------------------------------
+    # 4. Collect cached and freshly scraped documents
+    # ---------------------------------------------------------
+    all_web_docs: List[Document] = []
+    new_records_to_store: List[Dict[str, Any]] = []
+    seen_new_ids: set = set()
 
+    for url in urls:
+        source_info = _match_trusted_source(url)
+        source_name = source_info["name"]
+        trust_score = source_info["score"]
+
+        # =====================================================
+        # 4A. Check local cache (queue for validation; never bypass)
+        # =====================================================
         try:
-            parsed = urlparse(url)
-            parsed_domain = parsed.netloc.replace("www.", "")
-
-            matched_domain = next(
-                (d for d in TRUSTED_WEB_SOURCES if d in parsed_domain),
-                "Trusted Source"
+            existing_cache = vector_store.vectorstore.get(
+                where={"url": url},
+                include=["documents", "metadatas"],
             )
+        except Exception as exc:
+            logger.warning("Cache lookup failed for %s: %s", url, exc)
+            existing_cache = {}
 
-            source_info = TRUSTED_WEB_SOURCES.get(
-                matched_domain,
-                {"name": "Trusted Source", "score": 7}
-            )
+        cached_docs = existing_cache.get("documents") or []
+        cached_metas = existing_cache.get("metadatas") or []
+        cached_count_before = len(all_web_docs)
 
-            source_name = source_info["name"]
-
-            # -----------------------------------------------------
-            # Cache lookup pass
-            # -----------------------------------------------------
-            try:
-                existing_cache = vector_store.vectorstore.get(where={"url": url})
-
-                if existing_cache and existing_cache.get("ids"):
-                    cached_docs = existing_cache.get("documents", [])
-
-                    valid_cached = [
-                        doc
-                        for doc in cached_docs
-                        if isinstance(doc, str) and len(doc.strip()) > 120
-                    ]
-
-                    if valid_cached:
-                        logger.info(
-                            "💾 Cache hit. Loading %d validated chunks for: %s",
-                            len(valid_cached),
-                            url
-                        )
-
-                        source_chunks_map.setdefault(source_name, []).extend(valid_cached)
-
-                        if source_name not in context_sources:
-                            context_sources.append(source_name)
-
-                        continue
-
-            except Exception as cache_err:
-                logger.warning("Cache lookup pass bypassed safely: %s", cache_err)
-
-            # -----------------------------------------------------
-            # Web scraping pass
-            # -----------------------------------------------------
-            raw_chunks = (
-                web_scraper.scrape_to_structured_markdown(
-                    url,
-                    query_condition=clinical_subject or search_target
-                )
-                or []
-            )
-
-            raw_count = len(raw_chunks)
-            logger.info("📄 Scraper returned %d raw chunks from %s", raw_count, url)
-
-            # Quality Filter: Purge boilerplate text chunks under 120 characters
-            web_chunks = [
-                chunk
-                for chunk in raw_chunks
-                if len(chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)) > 120
-            ]
-
-            logger.info("🧹 Quality filter retained %d/%d chunks from %s", len(web_chunks), raw_count, url)
-
-            if not web_chunks:
-                logger.warning("⚠️ No usable chunks retained after quality filtering for %s", url)
+        for idx, doc_text in enumerate(cached_docs):
+            if not isinstance(doc_text, str) or len(doc_text.strip()) <= 120:
                 continue
 
-            # -----------------------------------------------------
-            # Metadata creation & vector DB persistence
-            # -----------------------------------------------------
-            path_parts = [p for p in parsed.path.split("/") if p]
+            doc_meta = (
+                cached_metas[idx]
+                if idx < len(cached_metas) and cached_metas[idx]
+                else {}
+            )
+            meta = dict(doc_meta)
 
-            condition = (
-                "Diet & Nutrition"
-                if search_domain == "nutrition"
-                else "General Health"
+            if not meta.get("section_header"):
+                meta["section_header"] = meta.get("section") or "Overview"
+
+            meta["condition"] = meta.get("condition") or ""
+            meta["title"] = meta.get("title") or ""
+            meta["source"] = meta.get("source") or source_name
+            meta["url"] = meta.get("url") or url
+
+            all_web_docs.append(
+                Document(
+                    page_content=doc_text,
+                    metadata=meta,
+                )
             )
 
-            target_triggers = {"conditions", "symptoms", "nutrition"}
-            matching_dirs = list(target_triggers.intersection(path_parts))
-
-            if matching_dirs:
-                idx = path_parts.index(matching_dirs[0])
-                if idx + 1 < len(path_parts):
-                    condition = path_parts[idx + 1].replace("-", " ").title()
-
-            processed_texts = []
-            processed_metadatas = []
-            processed_ids = []
-
-            for chunk_idx, chunk in enumerate(web_chunks[:3]):  # Limit to top 3 quality chunks per page
-                chunk_text = (
-                    chunk["text"]
-                    if isinstance(chunk, dict)
-                    else str(chunk)
-                )
-
-                existing_meta = (
-                    chunk.get("metadata", {})
-                    if isinstance(chunk, dict)
-                    else {}
-                )
-
-                meta = build_metadata(
-                    source=source_name,
-                    url=url,
-                    condition=existing_meta.get("condition", condition),
-                    section=existing_meta.get("section_header", "Overview"),
-                    trust_score=source_info["score"],
-                    risk=active_graph_risk,
-                    category=(
-                        "Diet & Nutrition"
-                        if search_domain == "nutrition"
-                        else "General Medicine"
-                    )
-                )
-
-                unique_seed = f"{url}#{chunk_idx}#{chunk_text}"
-                chunk_id = hashlib.sha256(unique_seed.encode("utf-8")).hexdigest()
-
-                if chunk_id not in processed_ids:
-                    processed_texts.append(chunk_text)
-                    processed_metadatas.append(meta)
-                    processed_ids.append(chunk_id)
-
-            if processed_texts:
-                vector_store.vectorstore.add_texts(
-                    texts=processed_texts,
-                    metadatas=processed_metadatas,
-                    ids=processed_ids
-                )
-
-                source_chunks_map.setdefault(source_name, []).extend(processed_texts)
-
-                if source_name not in context_sources:
-                    context_sources.append(source_name)
-
-        except Exception as page_ex:
-            logger.exception("❌ Isolated failure processing web page %s | Reason: %s", url, page_ex)
+        if len(all_web_docs) > cached_count_before:
+            logger.info(
+                "💾 Loaded %d cached chunks from %s",
+                len(all_web_docs) - cached_count_before,
+                url,
+            )
             continue
 
-    # =============================================================
-    # STEP 6 — DIVERSE ROUND-ROBIN INTERLEAVING
-    # =============================================================
-    MAX_WEB_CHUNKS = 5
-    retrieved_context = []
-    selected_sources = []
+        # =====================================================
+        # 4B. Scrape fresh content on cache miss
+        # =====================================================
+        try:
+            # Pass empty query_condition so the scraper derives condition from the page's canonical H1
+            raw_chunks = web_scraper.scrape_to_structured_markdown(
+                url,
+                query_condition="",
+            ) or []
+        except Exception as exc:
+            logger.warning("Scraping failed for %s: %s", url, exc)
+            continue
 
-    while (
-        len(retrieved_context) < MAX_WEB_CHUNKS
-        and any(source_chunks_map.values())
-    ):
-        for source_name in list(source_chunks_map.keys()):
-            if not source_chunks_map[source_name]:
+        if not raw_chunks:
+            continue
+
+        # =====================================================
+        # 4C. Normalize fresh chunks and metadata
+        # =====================================================
+        for raw_chunk in raw_chunks:
+            if isinstance(raw_chunk, Document):
+                text = raw_chunk.page_content
+                existing_meta = dict(raw_chunk.metadata or {})
+            elif isinstance(raw_chunk, dict):
+                text = raw_chunk.get("page_content") or raw_chunk.get("text") or ""
+                existing_meta = dict(raw_chunk.get("metadata") or {})
+            else:
                 continue
 
-            chunk = source_chunks_map[source_name].pop(0)
-            retrieved_context.append(chunk)
-            selected_sources.append(source_name)
+            if not isinstance(text, str) or len(text.strip()) <= 120:
+                continue
 
-            if len(retrieved_context) >= MAX_WEB_CHUNKS:
-                break
+            title = str(existing_meta.get("title") or "").strip()
+            condition = str(existing_meta.get("condition") or "").strip()
+            section = (
+                existing_meta.get("section_header")
+                or existing_meta.get("section")
+                or "Overview"
+            )
+
+            meta = build_metadata(
+                source=existing_meta.get("source") or source_name,
+                url=url,
+                condition=condition,
+                section=section,
+                trust_score=trust_score,
+                risk=risk_level,
+                category=(
+                    "Diet & Nutrition"
+                    if search_domain == "nutrition"
+                    else "General Medicine"
+                ),
+            )
+            meta["title"] = title
+
+            for key in ("author", "published_date"):
+                if existing_meta.get(key):
+                    meta[key] = existing_meta[key]
+
+            clean_text = text.strip()
+            all_web_docs.append(
+                Document(
+                    page_content=clean_text,
+                    metadata=meta,
+                )
+            )
+
+            doc_id = hashlib.sha256(f"{url}:{clean_text}".encode("utf-8")).hexdigest()
+            if doc_id not in seen_new_ids:
+                seen_new_ids.add(doc_id)
+                new_records_to_store.append(
+                    {
+                        "id": doc_id,
+                        "content": clean_text,
+                        "metadata": meta,
+                    }
+                )
+
+    # ---------------------------------------------------------
+    # 5. Persist only newly scraped documents & refresh BM25
+    # ---------------------------------------------------------
+    if new_records_to_store:
+        try:
+            vector_store.add_documents(new_records_to_store)
+            logger.info(
+                "Stored %d new web chunks in local cache.",
+                len(new_records_to_store),
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist scraped documents: %s", exc)
+
+    # ---------------------------------------------------------
+    # 6. Validate all candidate documents together
+    # ---------------------------------------------------------
+    if not all_web_docs:
+        return {
+            "retrieved_context": [],
+            "context_sources": [],
+            "retrieval_query": search_query,
+            "evidence_status": INSUFFICIENT,
+            "evidence_reason": "no_usable_documents",
+            "evidence_note": (
+                "Trusted sources were found, but no usable document "
+                "content could be retrieved."
+            ),
+            "risk_level": risk_level,
+            "show_risk_badge": search_domain != "nutrition",
+        }
+
+    if EVIDENCE_FILTER_ENABLED:
+        kept_docs, evidence_status, evidence_reason = validate_evidence(
+            docs=all_web_docs,
+            intent=intent,
+            keep=3,
+        )
+    else:
+        kept_docs = all_web_docs[:3]
+        evidence_status = "DISABLED"
+        evidence_reason = "evidence_filter_disabled"
+
+    # ---------------------------------------------------------
+    # 7. Handle insufficient / partial evidence status
+    # ---------------------------------------------------------
+    if evidence_status == INSUFFICIENT:
+        kept_docs = []
+        evidence_note = (
+            "The retrieved documents did not provide sufficient "
+            "evidence for the requested subject. The response should "
+            "avoid presenting unsupported information as established fact."
+        )
+    elif evidence_status == PARTIAL:
+        evidence_note = (
+            f"Partial evidence ({evidence_reason}). "
+            "The response should clearly identify information gaps "
+            "and avoid unsupported claims."
+        )
+    elif evidence_status == "DISABLED":
+        evidence_note = (
+            "Evidence validation is disabled. Retrieved documents "
+            "have not been checked for subject and intent coverage."
+        )
+    else:
+        evidence_note = None
+
+    # ---------------------------------------------------------
+    # 8. Build List[str] context from retained documents only
+    # ---------------------------------------------------------
+    retrieved_context: List[str] = []
+    context_sources: List[str] = []
+
+    for doc in kept_docs:
+        metadata = doc.metadata or {}
+        source = metadata.get("source", "Unknown source")
+        title = metadata.get("title", "")
+        section = metadata.get("section_header", "Overview")
+
+        retrieved_context.append(
+            f"Source: {source}\n"
+            f"Title: {title}\n"
+            f"Section: {section}\n"
+            f"Content:\n{doc.page_content}"
+        )
+
+        if source and source not in context_sources:
+            context_sources.append(source)
 
     logger.info(
-        "📚 Final web context: %d chunks from sources: %s",
-        len(retrieved_context),
-        selected_sources
-    )
-    logger.info(
-        "⏱️ Diverse Web Scraper Complete. Latency: %.2f ms | Retained Chunks: %d",
-        (time.time() - start_time) * 1000,
-        len(retrieved_context)
+        "Web retrieval complete | candidates=%d | retained=%d | status=%s (%s) | risk=%s",
+        len(all_web_docs),
+        len(kept_docs),
+        evidence_status,
+        evidence_reason,
+        risk_level,
     )
 
     return {
         "retrieved_context": retrieved_context,
         "context_sources": context_sources,
-        "retrieval_query": search_target,
-        "risk_level": active_graph_risk,
-        "show_risk_badge": search_domain != "nutrition"
+        "retrieval_query": search_query,
+        "evidence_status": evidence_status,
+        "evidence_reason": evidence_reason,
+        "evidence_note": evidence_note,
+        "risk_level": risk_level,
+        "show_risk_badge": search_domain != "nutrition",
     }
     
 def safe_refusal_node(state: AgentState) -> dict:

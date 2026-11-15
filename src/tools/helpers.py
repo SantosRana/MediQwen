@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from typing import Dict, Any, Optional, Tuple
 from datetime import datetime, timezone
 import unicodedata
+from urllib.parse import urlparse
 
 from config.settings import (
+    TRUSTED_WEB_SOURCES,
     STRUCTURAL_PHRASES,
     QUERY_FILLERS,
     TOKEN_REGEX,
@@ -109,8 +111,8 @@ def build_metadata(source, url, condition, section, trust_score, risk, category)
     """Uniform structural telemetry metadata dictionary factory pipeline."""
     return {
         "source": source,
-        "condition": condition,
-        "section_header": section,
+        "condition": condition or "",
+        "section_header": section or "Overview",
         "category": category,
         "risk_level": risk,
         "url": url,
@@ -120,6 +122,14 @@ def build_metadata(source, url, condition, section, trust_score, risk, category)
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
 
+def _match_trusted_source(url: str) -> Dict[str, Any]:
+    """Resolve institutional source name and authority score via exact host/subdomain match."""
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
+    for trusted_domain, info in TRUSTED_WEB_SOURCES.items():
+        clean_domain = trusted_domain.lower().removeprefix("www.")
+        if host == clean_domain or host.endswith(f".{clean_domain}"):
+            return info
+    return {"name": host or "Trusted Source", "score": 0}
 
 # SHARED QUERY INTENT RESOLVER & TEMPLATES
 # =========================================
@@ -134,6 +144,7 @@ _INTENT_PATTERNS = [
     ("side_effects",  r"\bside effects?\b"),
     ("risks",         r"\b(?:risks?|risk factors?)\b"),
     ("guidelines",    r"\b(?:guidelines?|recommendations?|evidence[- ]based)\b"),
+    ("prognosis",     r"\b(?:prognos\w*|outlook|life expectancy|how long (?:does|do|will))\b"),
     ("urgency",       r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)(?: (?:a|the) (?:doctor|gp|physician|specialist))?|what (?:should i do|to do)|what do i do)\b"),
 ]
 _INTENT_REGEX = {name: re.compile(pat) for name, pat in _INTENT_PATTERNS}
@@ -146,6 +157,7 @@ _DISPLAY_ORDER = (
     "treatment",
     "prevention",
     "complications",
+    "prognosis",
     "side_effects",
     "risks",
     "guidelines",
@@ -159,6 +171,7 @@ _INTENT_LABELS = {
     "treatment":     "treatment",
     "prevention":    "prevention",
     "complications": "complications",
+    "prognosis":     "outlook",
     "side_effects":  "side effects",
     "risks":         "risk factors",
     "guidelines":    "clinical guidelines",
@@ -172,6 +185,7 @@ _WEB_TEMPLATES = {
     "treatment":     "{subject}{loc} treatment",
     "prevention":    "{subject}{loc} prevention",
     "complications": "{subject}{loc} complications",
+    "prognosis":     "{subject}{loc} prognosis and outlook",
     "side_effects":  "{subject}{loc} side effects",
     "risks":         "{subject}{loc} risk factors",
     "guidelines":    "{subject}{loc} clinical guidelines",
@@ -198,6 +212,7 @@ _STANDALONE_WEB_TEMPLATES = {
     "symptoms":      "{topic} symptoms",
     "causes":        "causes of {topic}",
     "diagnosis":     "how is {topic} diagnosed",
+    "prognosis":     "{topic} prognosis",
     "treatment":     "treatment for {topic}",
     "prevention":    "how to prevent {topic}",
     "complications": "complications of {topic}",
@@ -212,6 +227,7 @@ _LOCAL_INTENT_KEYWORD = {
     "causes":        "causes",
     "symptoms":      "symptoms",
     "diagnosis":     "diagnosis",
+    "prognosis":     "outlook",
     "prevention":    "prevention",
     "complications": "complications",
     "side_effects":  "side effects",
@@ -263,10 +279,9 @@ def _tokens(text: str) -> set:
 
 
 def _scaffold_tokens(text: str) -> list:
-    """Strips smart quotes/apostrophes and filters out conversational scaffold words."""
     text = re.sub(r"[\u2018\u2019']", "", text.lower())
+    text = re.sub(r"\bvitamin\s+([a-k]\d{0,2})\b", r"vitamin-\1", text)   # keep vitamin letter
     return [t for t in re.findall(r"[\w-]+", text) if t not in _SCAFFOLD_WORDS]
-
 
 def _is_relational(query: str) -> bool:
     """

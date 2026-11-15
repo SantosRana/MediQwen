@@ -27,7 +27,8 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
-from models.embeddings import initialize_embeddings, normalize_vectors
+from models.embeddings import get_shared_embeddings, normalize_vectors
+
 
 
 logger = logging.getLogger("mediqwen_scope_classifier")
@@ -208,7 +209,7 @@ class BGEScopeClassifier:
         logger.info("Initializing BGE scope classifier...")
 
         self.hf_embeddings = self.hf_embeddings = (
-        embeddings if embeddings is not None else initialize_embeddings()
+        embeddings if embeddings is not None else get_shared_embeddings()
     )
         self.prototype_embeddings: Dict[str, np.ndarray] = {}
 

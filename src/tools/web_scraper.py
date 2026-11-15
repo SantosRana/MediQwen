@@ -2,7 +2,7 @@
 
 import logging
 import hashlib
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Tuple
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 from ddgs import DDGS
@@ -19,9 +19,31 @@ class MedicalWebScraper:
     as a backup fallback whenever local database lookups fail.
     """
 
-    # Domain groupings for domain-specific search routing
-    NUTRITION_DOMAINS = ["healthline.com", "hsph.harvard.edu", "eatright.org", "webmd.com"]
-    CLINICAL_DOMAINS = ["nhs.uk", "who.int", "mayoclinic.org"]
+    # Static-HTML institutional domains compatible with requests + BeautifulSoup
+    NUTRITION_DOMAINS = [
+    "medlineplus.gov",
+    "nhs.uk",
+    "ods.od.nih.gov",
+    "nutrition.gov", 
+    ]
+    
+    CLINICAL_DOMAINS = [
+        "nhs.uk",
+        "who.int",
+        "medlineplus.gov",
+        "mayoclinic.org",
+        "cdc.gov",
+    ]
+
+    _NOISE_HEADERS = (
+        "reference",
+        "source",
+        "read this next",
+        "related",
+        "more on",
+        "about the author",
+        "further reading",
+    )
 
     def __init__(self):
         self.session = requests.Session()
@@ -170,6 +192,23 @@ class MedicalWebScraper:
         urls = list(dict.fromkeys(urls))[:max_results]
         logger.info("Final trusted URLs: %d | %s", len(urls), urls)
         return urls
+    
+    @classmethod
+    def _extract_sections(cls, root) -> List[Tuple[str, List[str]]]:
+        sections, header, units = [], "Overview", []
+        for el in root.find_all(["h2", "h3", "p", "li"]):
+            if el.name == "li" and el.find("p"):
+                continue  # avoid double-counting nested <p> inside <li>
+            text = el.get_text(" ", strip=True)
+            if el.name in ("h2", "h3"):
+                if units and not header.lower().startswith(cls._NOISE_HEADERS):
+                    sections.append((header, units))
+                header, units = text, []
+            elif len(text) > (15 if el.name == "li" else 40):
+                units.append(text)
+        if units and not header.lower().startswith(cls._NOISE_HEADERS):
+            sections.append((header, units))
+        return sections
 
     def scrape_to_structured_markdown(self, url: str, query_condition: str) -> List[Dict[str, Any]]:
         """
@@ -187,7 +226,15 @@ class MedicalWebScraper:
                 timeout=(4, 10),
                 allow_redirects=True
             )
+            if response.status_code == 403:
+                logger.warning(
+                "Access denied (403) by source: %s. "
+                "Skipping this URL and continuing with other sources.",
+                url,
+            )
+                return []
             response.raise_for_status()
+            
 
             # Guardrail 1: Post-redirect domain check
             all_trusted = self.NUTRITION_DOMAINS + self.CLINICAL_DOMAINS
@@ -205,72 +252,74 @@ class MedicalWebScraper:
 
             # Extract title
             page_title = soup.find("h1")
-            title_text = page_title.get_text(strip=True) if page_title else query_condition.title()
+            title_text = page_title.get_text(" ", strip=True) if page_title else (query_condition or "").strip().title()
 
             # Strip non-semantic elements
             for tag in soup(["script", "style", "nav", "header", "footer", "form", "aside", "iframe"]):
                 tag.extract()
 
-            # Collect meaningful paragraphs (> 40 chars)
-            paragraphs = [p.get_text(strip=True) for p in soup.find_all("p") if len(p.get_text(strip=True)) > 40]
-            if not paragraphs:
-                return []
-
-            # Dynamic domain metadata lookup via central settings using final redirected URL
-            parsed_domain = urlparse(response.url).netloc.replace("www.", "")
-            matched_key = next((d for d in TRUSTED_WEB_SOURCES if d in parsed_domain), "Trusted Source")
-            source_info = TRUSTED_WEB_SOURCES.get(matched_key, {"name": "Trusted Source", "score": 7})
+            # Exact hostname / subdomain metadata lookup using final redirected URL
+            parsed_domain = (urlparse(response.url).hostname or "").lower().rstrip(".")
+            matched_key = next(
+                (
+                    domain
+                    for domain in TRUSTED_WEB_SOURCES
+                    if parsed_domain == domain or parsed_domain.endswith(f".{domain}")
+                ),
+                None,
+            )
+            source_info = TRUSTED_WEB_SOURCES.get(
+                matched_key,
+                {"name": "Trusted Source", "score": 7},
+            )
 
             source_org = source_info["name"]
             trust_score = source_info["score"]
 
-            # Paragraph-aware chunking (preserves complete sentences)
+            # Prefer explicit clinical_subject; fall back to page H1 when empty
+            condition = (query_condition or "").strip().lower()
+            if not condition:
+                condition = title_text.strip().lower()
+                
+            root = soup.find("article") or soup.find("main") or soup
+            sections = self._extract_sections(root)
+            if not sections:
+                return []
+
             chunks_payload = []
-            chunk_units = []
-            current_len = 0
-
-            for p in paragraphs:
-                if current_len + len(p) > 600 and chunk_units:
-                    chunk_body = "\n".join(chunk_units)
-                    semantic_text = f"Context: {query_condition.upper()} guidance from {source_org}.\n{chunk_body}"
-
-                    chunk_id = hashlib.sha256(semantic_text.encode("utf-8")).hexdigest()
-
-                    chunks_payload.append({
-                        "id": chunk_id,
-                        "text": semantic_text,
-                        "metadata": {
-                            "source": source_org,
-                            "url": response.url,
-                            "trust_score": trust_score,
-                            "content_type": "cached_web_fallback",
-                            "condition": query_condition.lower()
-                        }
-                    })
-                    chunk_units = []
-                    current_len = 0
-
-                chunk_units.append(f"- {p}")
-                current_len += len(p)
-
-            # Flush residual chunk
-            if chunk_units:
-                chunk_body = "\n".join(chunk_units)
-                semantic_text = f"Context: {query_condition.upper()} guidance from {source_org}.\n{chunk_body}"
-                chunk_id = hashlib.sha256(semantic_text.encode("utf-8")).hexdigest()
-                chunks_payload.append({
-                    "id": chunk_id,
-                    "text": semantic_text,
-                    "metadata": {
-                        "source": source_org,
-                        "url": response.url,
-                        "trust_score": trust_score,
-                        "content_type": "cached_web_fallback",
-                        "condition": query_condition.lower()
-                    }
-                })
+            for header, units in sections:
+                batch, size = [], 0
+                for u in units + [None]:  # None = flush sentinel
+                    if u is None or (size + len(u) > 600 and batch):
+                        body = "\n".join(f"- {b}" for b in batch)
+                        text = f"### Document: {title_text}\n### Section: {header}\n\n{body}"
+                        chunks_payload.append({
+                            "id": hashlib.sha256(f"{response.url}#{header}#{text}".encode()).hexdigest(),
+                            "text": text,
+                            "metadata": {
+                                "source": source_org,
+                                "url": response.url,
+                                "trust_score": trust_score,
+                                "content_type": "cached_web_fallback",
+                                "condition": condition,
+                                "title": title_text,
+                                "section_header": header,
+                            },
+                        })
+                        batch, size = [], 0
+                    if u is not None:
+                        batch.append(u)
+                        size += len(u)
 
             return chunks_payload
+        
+        except requests.exceptions.HTTPError as exc:
+            logger.warning("HTTP error while fetching %s: %s", url, exc)
+            return []
+
+        except requests.exceptions.RequestException as exc:
+            logger.warning("Network error while fetching %s: %s", url, exc)
+            return []
 
         except Exception as e:
             logger.error("❌ Structured markdown parsing failed for %s: %s", url, e)
