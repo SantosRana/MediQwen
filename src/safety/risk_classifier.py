@@ -37,7 +37,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from models.embeddings import get_shared_embeddings, normalize_vectors
-from tools.helpers import normalize_input_text
+from tools.text_utils import normalize_input_text
 
 
 logger = logging.getLogger("mediqwen_risk_classifier")

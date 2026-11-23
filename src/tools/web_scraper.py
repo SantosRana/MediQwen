@@ -103,8 +103,9 @@ class MedicalWebScraper:
         try:
             with DDGS() as ddgs:
                 # -------------------------------------------------
-                # PASS 1: Individual trusted-domain searches
+                # PASS 1: Individual trusted-domain searches (1 URL per domain first)
                 # -------------------------------------------------
+                overflow_urls = []
                 for domain in allowed_domains:
                     if len(urls) >= max_results:
                         break
@@ -116,10 +117,11 @@ class MedicalWebScraper:
                         results = list(
                             ddgs.text(
                                 domain_query,
-                                max_results=max(3, max_results * 2)
+                                max_results=max(3, max_results * 2),
                             )
                         )
 
+                        added_for_domain = 0
                         for result in results:
                             href = result.get("href", "").strip()
 
@@ -133,19 +135,25 @@ class MedicalWebScraper:
                             if clean_path.endswith(excluded_extensions):
                                 continue
 
-                            if href not in urls:
-                                urls.append(href)
+                            if href in urls or href in overflow_urls:
+                                continue
 
-                            if len(urls) >= max_results:
-                                break
+                            if added_for_domain == 0:
+                                urls.append(href)
+                                added_for_domain += 1
+                            else:
+                                overflow_urls.append(href)
 
                     except Exception as exc:
-                        logger.warning(
-                            "Search failed for %s: %s",
-                            domain,
-                            exc
-                        )
+                        logger.warning("Search failed for %s: %s", domain, exc)
                         continue
+
+                if len(urls) < max_results and overflow_urls:
+                    for href in overflow_urls:
+                        if href not in urls:
+                            urls.append(href)
+                        if len(urls) >= max_results:
+                            break
 
                 # -------------------------------------------------
                 # PASS 2: Broad search fallback

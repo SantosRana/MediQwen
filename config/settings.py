@@ -16,7 +16,7 @@ EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
 
 # Safety Controls
 ENABLE_SAFETY_CHECKS = True
-EVIDENCE_FILTER_ENABLED: bool = False
+EVIDENCE_FILTER_ENABLED: bool = True
 
 # Regex Search Tokens & Filler Normalizers
 TOKEN_REGEX = re.compile(r"\b\w+\b")
@@ -33,16 +33,101 @@ QUERY_FILLERS = [
     re.compile(r"\bcould you\b", re.IGNORECASE),
 ]
 
+
 # Intent Keywords for Web Search Scoping
+
 ALLERGY_KEYWORDS = {
-    "hives", "urticaria", "rash", "allergy", "allergic", "swelling",
-    "itching", "eczema", "dermatitis", "anaphylaxis", "histamine"
+    # Allergy terminology
+    "allergy", "allergies", "allergic", "allergen", "allergens",
+    "hypersensitivity", "sensitization", "sensitisation",
+
+    # Urticaria and skin reactions
+    "hive", "hives", "urticaria",
+    "rash", "rashes", "itch", "itching", "itchy",
+    "pruritus", "wheal", "wheals",
+    "eczema", "dermatitis",
+    "angioedema", "swelling", "swollen",
+    "redness", "inflammation",
+
+    # Severe allergic reactions
+    "anaphylaxis", "anaphylactic",
+    "anaphylactoid", "histamine",
+    "antihistamine", "antihistamines",
+
+    # Common allergy triggers
+    "pollen", "dust", "mold", "mould",
+    "pet", "dander", "latex",
+    "peanut", "peanuts", "shellfish",
+    "seafood", "insect", "insects",
+    "stings", "venom",
+
+    # Other allergy-related conditions
+    "hay fever", "allergic rhinitis",
+    "food allergy", "contact allergy",
+    "drug allergy", "seasonal allergy",
 }
 
+
 NUTRITION_KEYWORDS = {
-    "diet", "food", "nutrition", "eat", "eating", "vitamin", "meal",
-    "calories", "protein", "carbs", "magnesium", "supplement", "nutrients"
+    # General nutrition
+    "diet", "diets", "dietary",
+    "food", "foods", "nutrition", "nutritional",
+    "nutrient", "nutrients",
+    "meal", "meals", "eating", "eat",
+    "intake", "consumption", "feeding",
+
+    # Vitamins
+    "vitamin", "vitamins",
+    "multivitamin", "multivitamins",
+    "vitamin a", "vitamin b", "vitamin c",
+    "vitamin d", "vitamin e", "vitamin k",
+    "folate", "folic acid",
+
+    # Minerals
+    "mineral", "minerals",
+    "magnesium", "calcium", "iron",
+    "zinc", "potassium", "sodium",
+    "selenium", "iodine", "phosphorus",
+
+    # Macronutrients
+    "protein", "proteins",
+    "carbohydrate", "carbohydrates",
+    "carb", "carbs",
+    "fat", "fats", "fatty acid", "fatty acids",
+    "fiber", "fibers", "fibre", "fibres",
+    "sugar", "sugars",
+    "starch", "starches",
+
+    # Specific nutrients
+    "omega-3", "omega 3", "omega3",
+    "omega-6", "omega 6", "omega6",
+    "amino acid", "amino acids",
+    "antioxidant", "antioxidants",
+    "probiotic", "probiotics",
+    "prebiotic", "prebiotics",
+
+    # Dietary measurements
+    "calorie", "calories",
+    "kilocalorie", "kilocalories",
+    "macronutrient", "macronutrients",
+    "micronutrient", "micronutrients",
+    "rda", "recommended daily allowance",
+    "daily value", "daily intake",
+
+    # Supplements
+    "supplement", "supplements",
+    "supplementation", "deficiency",
+    "deficiencies",
+
+    # Dietary patterns
+    "vegan", "vegetarian",
+    "keto", "ketogenic",
+    "pescatarian", "mediterranean",
+    "gluten-free", "lactose-free",
+    "low-carb", "low-fat",
+    "high-protein",
 }
+
 
 # FSM & Intent Keywords (Used in run_dialogue_manager)
 AFFIRMATION_EXPRESSIONS = {
@@ -69,6 +154,48 @@ AFFIRMATION_EXPRESSIONS = {
     
 }
 
+NEGATION_EXPRESSIONS = {
+    "no",
+    "nope",
+    "nah",
+    "not really",
+    "no thanks",
+    "no thank you",
+    "incorrect",
+    "wrong",
+    "neither",
+    "cancel",
+}
+
+# Brief conversational acknowledgments that preserve an active clinical state
+# and subject without triggering retrieval; broader casual turns close the
+# clinical episode and clear clinical_subject.
+CASUAL_ACK_RE = re.compile(
+    r"^(?:thanks?(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|"
+    r"thank\s+you(?:\s+(?:so\s+much|very\s+much))?|"
+    r"got\s+it|okay|ok|alright|cool|understood|i\s+see|makes\s+sense)[!.,\s]*$",
+    re.IGNORECASE,
+)
+
+GENERIC_CONDITION_LABELS = frozenset({
+    "general health",
+    "general medicine",
+    "unknown",
+    "overview",
+    "notes",
+})
+
+NON_TOPIC_WORDS = frozenset({
+    "option", "options",
+    "way", "ways",
+    "method", "methods",
+    "kind", "kinds",
+    "thing", "things",
+    "detail", "details",
+    "info", "information",
+    "advice", "help",
+    "step", "steps",
+})
 
 # Continuation Patterns (Used in run_dialogue_manager for sameness anchoring)
 CONTINUATION_PATTERNS = [

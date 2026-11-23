@@ -28,8 +28,11 @@ class FakeIntent:
         elif not self.clean_query and self.user_query:
             self.clean_query = self.user_query
 
+
 def test_empty_candidates_returns_insufficient():
-    kept, status, reason = validate_evidence([], FakeIntent(intents=["treatment"], subject="urticaria"))
+    kept, status, reason = validate_evidence(
+        [], FakeIntent(intents=["treatment"], subject="urticaria")
+    )
     assert kept == []
     assert status == INSUFFICIENT
     assert reason == "no_candidates"
@@ -50,20 +53,25 @@ def test_wrong_condition_is_dropped_as_subject_mismatch():
     assert reason == "subject_mismatch"
 
 
-def test_multi_word_condition_partial_overlap_does_not_reach_sufficient():
-    # "heart failure" shares "heart" with "heart attack", so it must stay rank-1 (PARTIAL), not rank-2
+def test_multi_word_condition_shared_word_is_rejected_as_subject_mismatch():
+    # "heart failure" shares "heart" with "heart attack", but neither metadata nor contiguous
+    # body phrase matches "heart attack" -> must be dropped (INSUFFICIENT), not PARTIAL.
     docs = [
         FakeDoc(
             page_content="Heart failure treatment includes ACE inhibitors and diuretics.",
             metadata={"condition": "Heart Failure", "title": "Heart Failure", "section_header": "Treatment"},
-        )
+        ),
+        FakeDoc(
+            page_content="A sudden panic attack can cause a racing heart.",
+            metadata={"condition": "Panic Disorder", "title": "Panic Attack", "section_header": "Treatment"},
+        ),
     ]
     kept, status, reason = validate_evidence(
         docs, FakeIntent(intents=["treatment"], subject="heart attack")
     )
-    assert len(kept) == 1
-    assert status == PARTIAL
-    assert reason == "subject_unverified"
+    assert kept == []
+    assert status == INSUFFICIENT
+    assert reason == "subject_mismatch"
 
 
 def test_promotes_matching_intent_chunk_beyond_top_3_to_sufficient():
@@ -78,7 +86,7 @@ def test_promotes_matching_intent_chunk_beyond_top_3_to_sufficient():
     )
     assert status == SUFFICIENT
     assert reason == "ok"
-    assert len(kept) == 3
+    assert len(kept) == 1
     assert kept[0].metadata["section_header"] == "Treatment"
 
 
@@ -92,7 +100,20 @@ def test_partial_when_one_requested_intent_is_missing():
     )
     assert status == PARTIAL
     assert reason == "no_evidence_for:treatment"
-    assert len(kept) == 2
+    assert len(kept) == 1
+    assert kept[0].metadata["section_header"] == "Causes"
+
+
+def test_explicit_intent_with_no_matching_headers_returns_empty_partial():
+    docs = [
+        FakeDoc("Urticaria causes itchy wheals.", {"condition": "Urticaria", "section_header": "Symptoms"}),
+    ]
+    kept, status, reason = validate_evidence(
+        docs, FakeIntent(intents=["treatment"], subject="urticaria")
+    )
+    assert kept == []
+    assert status == PARTIAL
+    assert reason == "no_evidence_for:treatment"
 
 
 def test_body_only_alias_or_web_chunk_returns_partial_subject_unverified():
@@ -123,7 +144,8 @@ def test_no_subject_query_resolves_to_subject_unverified_when_docs_exist():
     assert len(kept) == 1
     assert status == PARTIAL
     assert reason == "subject_unverified"
-    
+
+
 def test_definition_query_promotes_overview_to_sufficient():
     docs = [
         FakeDoc("Hypertension treatments include ACE inhibitors.", {"condition": "Hypertension", "section_header": "Treatments"}),
@@ -136,6 +158,7 @@ def test_definition_query_promotes_overview_to_sufficient():
     )
     assert status == SUFFICIENT
     assert reason == "ok"
+    assert len(kept) == 3
     assert kept[0].metadata["section_header"] == "Overview"
 
 
@@ -149,3 +172,41 @@ def test_prognosis_intent_matches_outlook_and_duration():
     assert status == SUFFICIENT
     assert reason == "ok"
     assert len(kept) == 1
+
+
+def test_recommended_intake_intent_matches_intake_headers():
+    docs = [
+        FakeDoc(
+            "Adults aged 19-70 need 15 mcg (600 IU) of vitamin D daily.",
+            {"condition": "vitamin d", "title": "Vitamin D", "section_header": "Recommended Intakes"},
+        ),
+    ]
+    kept, status, reason = validate_evidence(
+        docs,
+        FakeIntent(
+            intents=["recommended_intake"],
+            subject=None,
+            user_query="How much vitamin D do I need per day?",
+        ),
+    )
+    assert status == SUFFICIENT
+    assert reason == "ok"
+    assert len(kept) == 1
+    
+def test_subject_in_section_header_only_stays_partial_subject_unverified():
+    docs = [
+        FakeDoc(
+            page_content="Systemic lupus erythematosus treatment often includes hydroxychloroquine.",
+            metadata={
+                "condition": "Autoimmune Disorders",
+                "title": "Autoimmune Disorders",
+                "section_header": "Lupus Treatment",
+            },
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs, FakeIntent(intents=["treatment"], subject="lupus")
+    )
+    assert len(kept) == 1
+    assert status == PARTIAL
+    assert reason == "subject_unverified"

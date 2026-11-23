@@ -2,6 +2,7 @@
 torch==2.12.0
 transformers==5.9.0
 accelerate==1.13.0
+seaborn==0.13.2
 
 # Agent Architecture & FSM (LangGraph / LangChain)
 langgraph==1.2.1

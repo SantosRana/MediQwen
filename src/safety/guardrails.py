@@ -9,8 +9,7 @@ can preserve emergency metadata even when content validation blocks a request.
 import logging
 import re
 from typing import Any, Dict, List, Tuple
-
-from tools.helpers import normalize_input_text
+from tools.text_utils import normalize_input_text
 
 logger = logging.getLogger("guardrails")
 
@@ -124,7 +123,7 @@ class Guardrails:
         r"\b(?:debug|fix|refactor|compile)\s+(?:this|the|my)?\s*(?:python|javascript|typescript|java|c\+\+(?!\w)|cpp|c#(?!\w)|sql|bash)\s+(?:code|script|program|function|class)\b",
         
         # Added troubleshooting patterns to catch requests for help with programming errors
-        r"\b(?:debug|fix|resolve)\W+(?:[\w.+#-]+\W+){0,8}(?:segmentation\s+fault|error|bug|exception)\b",
+        r"\b(?:debug|fix|resolve)\W+(?:[\w.+#-]+\W+){0,8}(?:segmentation\s+fault|stack\s*trace|traceback|(?:code|build|compile|syntax|runtime|python|java\w*|sql)\s+(?:error?|bug?|exception?))\b",
     ]
 
     DISCLAIMER_MARKER = "Clinical Communication Boundary Notice"

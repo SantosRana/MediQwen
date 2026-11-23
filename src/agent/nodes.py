@@ -22,7 +22,21 @@ from rag.vector_store import MedicalVectorStore
 from rag.evidence_validator import validate_evidence, SUFFICIENT, PARTIAL, INSUFFICIENT
 from tools.web_scraper import MedicalWebScraper
 from config.settings import *
-from tools.helpers import *
+from tools.intent_resolver import (
+    build_local_query,
+    build_web_query,
+    is_usable_subject,
+    resolve_query_intent,
+    resolve_search_domain,
+)
+from tools.subject_clarifier import (
+    classify_clarification_reply,
+    harvest_subject_suggestion,
+)
+from tools.text_utils import (
+    _match_trusted_source,
+    build_metadata,
+)
 from preprocessing.image_processor import MedicalImageProcessor
 
 # Configure logging
@@ -95,6 +109,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "query_intent": None,
             "process_image": False,
             "processed_image_payload": None,
+            "active_skill": None,
             "routing_trace": trace + ["dialogue_mgr -> blocked_refusal"],
         }
 
@@ -104,11 +119,12 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     query_intent = resolve_query_intent(
         user_query=user_query,
         clinical_subject=existing_subject,
+        scope=state.get("scope"),
     )
     has_clinical_intent = bool(query_intent.intents)
 
     # =============================================================
-    # STEP 1.5 — MULTIMODAL EVENT & CONTEXT BOUNDARY EVALUATION
+    # STEP 1.3 — MULTIMODAL EVENT & CONTEXT BOUNDARY EVALUATION
     # =============================================================
     if has_image:
         is_explicit_continuation = False
@@ -161,8 +177,88 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             + [
                 f"dialogue_mgr: scope=MULTIMODAL | state=multimodal_triage | retrieval={has_clinical_intent} | subject={active_subject}"
             ],
+            "active_skill": None,
+            "suggested_subject": None,
+            "pending_query": None,
+            "ambiguous_subject": False,
         }
 
+    # =============================================================
+    # STEP 1.4 — SUBJECT CLARIFICATION FOLLOW-UP RESOLUTION
+    # =============================================================
+    suggested_subject = (state.get("suggested_subject") or "").strip() or None
+    pending_query = (state.get("pending_query") or "").strip() or None
+
+    if followup_pending_in and suggested_subject:
+        reply_kind = classify_clarification_reply(user_query)
+
+        if reply_kind == "affirmed":
+            restored_query = pending_query or f"Tell me about {suggested_subject}"
+            confirmed_intent = resolve_query_intent(
+                user_query=restored_query,
+                clinical_subject=suggested_subject,
+                scope="MEDICAL",
+            )
+            logger.info(
+                "✅ User confirmed suggested subject '%s' | restoring query='%s'",
+                suggested_subject,
+                restored_query,
+            )
+            return {
+                "is_safe": True,
+                "dialog_state": "clinical",
+                "scope": "MEDICAL",
+                "scope_source": "USER_CLARIFICATION_CONFIRMED",
+                "decision": "HIGH_CONFIDENCE",
+                "requires_retrieval": True,
+                "clinical_subject": suggested_subject,
+                "suggested_subject": None,
+                "pending_query": None,
+                "ambiguous_subject": False,
+                "followup_pending": False,
+                "is_affirmation_response": False,
+                "agent_response": "",
+                "user_query": restored_query,
+                "image_path": None,
+                "processed_image_payload": None,
+                "query_intent": confirmed_intent,
+                "process_image": False,
+                "active_skill": None,
+                "routing_trace": trace
+                + [f"dialogue_mgr -> confirmed_subject({suggested_subject}) -> classifier"],
+            }
+
+        if reply_kind == "declined":
+            logger.info("🚫 User declined suggested subject '%s'", suggested_subject)
+            return {
+                "is_safe": True,
+                "dialog_state": "chat",
+                "scope": "CASUAL",
+                "scope_source": "USER_CLARIFICATION_DECLINED",
+                "decision": "HIGH_CONFIDENCE",
+                "requires_retrieval": False,
+                "clinical_subject": None,
+                "suggested_subject": None,
+                "pending_query": None,
+                "ambiguous_subject": False,
+                "followup_pending": False,
+                "is_affirmation_response": True,
+                "agent_response": (
+                    "Understood — I will not search under that condition. "
+                    "Please share the exact condition or symptoms you would like help with."
+                ),
+                "user_query": user_query,
+                "image_path": None,
+                "processed_image_payload": None,
+                "query_intent": None,
+                "process_image": False,
+                "active_skill": None,
+                "routing_trace": trace + ["dialogue_mgr -> declined_subject -> generator"],
+            }
+
+        # User asked a new unrelated question -> clear stale clarification state and continue
+        followup_pending_in = False
+        
     # =============================================================
     # STEP 2 — SCOPE / TAXONOMY CLASSIFICATION
     # =============================================================
@@ -228,6 +324,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         query_intent = resolve_query_intent(
             user_query=user_query,
             clinical_subject=clinical_subject,
+            scope=scope,
         )
 
     # =============================================================
@@ -313,6 +410,10 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         "processed_image_payload": None,  # Reset image payload for text-only turns
         "query_intent": query_intent if requires_retrieval else None,
         "process_image": False,
+        "active_skill": None,
+        "suggested_subject": None,
+        "pending_query": None,
+        "ambiguous_subject": False,
         "routing_trace": trace
         + [
             f"dialogue_mgr: scope={scope} (source={scope_source}) | state={current_state} | retrieval={requires_retrieval} | subject={clinical_subject}"
@@ -570,17 +671,19 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
     """
     logger.info("=== [Node: Local Vector Retrieval] ===")
     start_time = time.perf_counter()
+    trace = state.get("routing_trace", []) or []
 
     if not state.get("requires_retrieval", False):
         logger.info("ℹ️ requires_retrieval is False. Bypassing vector retrieval.")
         return {
-            "retrieved_context": [],
-            "context_sources": [],
-            "top_retrieval_distance": 0.0,
-            "retrieval_query": None,
-            "evidence_note": None,
-            "vector_search_latency_ms": 0.0,
-        }
+        "retrieved_context": [],
+        "context_sources": [],
+        "top_retrieval_distance": 0.0,
+        "retrieval_query": None,
+        "evidence_note": None,
+        "vector_search_latency_ms": 0.0,
+        "routing_trace": trace + ["retriever -> retrieval_not_required -> generator"],
+         }
 
     user_query = state.get("user_query", "").strip()
     clinical_subject = state.get("clinical_subject")
@@ -589,6 +692,7 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
     intent = resolve_query_intent(
         user_query=user_query,
         clinical_subject=clinical_subject,
+        scope=state.get("scope"),
     )
 
     # 2. Build local query optimized for BGE embedding similarity (d <= 0.55)
@@ -597,7 +701,13 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
 
     search_results = []
     top_distance = 1.0
+    status = INSUFFICIENT
+    reason = "no_candidates"
     evidence_note = None
+
+    raw_candidates: List[Document] = []
+    suggested_subject = None
+    ambiguous_subject = False
 
     try:
         # Fetch k=8 candidates so intent-matched chunks beyond rank 3 can be promoted
@@ -605,14 +715,25 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
             vector_store.hybrid_search(query=search_query, k=8, score_threshold=0.55)
             or []
         )
-        kept, status, reason = validate_evidence(search_results, intent)
+        raw_candidates = list(search_results)
 
-        if (
-            EVIDENCE_FILTER_ENABLED
-            and str(state.get("risk_level", "")).upper() != "EMERGENCY"
-        ):
+        if EVIDENCE_FILTER_ENABLED:
+            kept, status, reason = validate_evidence(search_results, intent)
             search_results = kept
-            evidence_note = reason if status == "PARTIAL" else None
+            if status == PARTIAL:
+                evidence_note = (
+                    f"Partial evidence ({reason}). "
+                    "The response should clearly identify information gaps "
+                    "and avoid unsupported claims."
+                )
+        else:
+            status = "DISABLED"
+            reason = "evidence_filter_disabled"
+
+        if status == INSUFFICIENT and reason in {"subject_mismatch", "no_candidates"}:
+            suggested_subject, ambiguous_subject = harvest_subject_suggestion(
+                intent, raw_candidates, vector_store
+            )
 
         search_results = search_results[:3]
 
@@ -623,6 +744,7 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
             logger.info("ℹ️ Zero candidates cleared retrieval/evidence validation.")
 
     except Exception as e:
+        reason = "vector_search_error"
         logger.exception("❌ Local vector search execution failed: %s", e)
 
     retrieved_chunks = [doc.page_content for doc in search_results]
@@ -639,6 +761,8 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
         len(retrieved_chunks),
     )
 
+    route_outcome = "context_found" if retrieved_chunks else "db_miss"
+
     return {
         "intent": intent,
         "retrieved_context": retrieved_chunks,
@@ -649,6 +773,10 @@ def run_vector_search(state: AgentState) -> Dict[str, Any]:
         "evidence_reason": reason,
         "evidence_note": evidence_note,
         "vector_search_latency_ms": elapsed_ms,
+        "routing_trace": trace + [f"retriever -> {route_outcome} (status={status})"],
+        "suggested_subject": suggested_subject,
+        "pending_query": user_query if (suggested_subject or ambiguous_subject) else None,
+        "ambiguous_subject": ambiguous_subject,
     }
 
 def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
@@ -662,6 +790,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     user_query = state.get("user_query", "").strip()
     clinical_subject = state.get("clinical_subject")
     risk_level = state.get("risk_level") or "LOW"
+    trace = state.get("routing_trace", []) or []
 
     # ---------------------------------------------------------
     # 1. Check whether retrieval is required
@@ -676,6 +805,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             "evidence_note": None,
             "risk_level": risk_level,
             "show_risk_badge": False,
+            "routing_trace": trace + ["web_search_tool -> retrieval_not_required"],
         }
 
     # ---------------------------------------------------------
@@ -686,6 +816,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         intent = resolve_query_intent(
             user_query=user_query,
             clinical_subject=clinical_subject,
+            scope=state.get("scope"),
         )
 
     search_query = build_web_query(intent) or intent.clean_query
@@ -712,6 +843,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             "evidence_note": "No trusted medical sources were found for this query.",
             "risk_level": risk_level,
             "show_risk_badge": search_domain != "nutrition",
+            "routing_trace": trace + ["web_search_tool -> no_trusted_urls_found"],
         }
 
     urls = sorted(
@@ -889,14 +1021,27 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             ),
             "risk_level": risk_level,
             "show_risk_badge": search_domain != "nutrition",
+            "routing_trace": trace + ["web_search_tool -> no_usable_documents"],
         }
 
     if EVIDENCE_FILTER_ENABLED:
         kept_docs, evidence_status, evidence_reason = validate_evidence(
             docs=all_web_docs,
             intent=intent,
-            keep=3,
+            keep=4,
         )
+        suggested_subject = state.get("suggested_subject") if evidence_status == INSUFFICIENT else None
+        ambiguous_subject = bool(state.get("ambiguous_subject", False)) if evidence_status == INSUFFICIENT else False
+        pending_query = state.get("pending_query") if (suggested_subject or ambiguous_subject) else None
+
+        if evidence_status == INSUFFICIENT and evidence_reason == "subject_mismatch":
+            web_suggested, web_ambiguous = harvest_subject_suggestion(
+                intent, all_web_docs, vector_store
+            )
+            if web_suggested or web_ambiguous:
+                suggested_subject = web_suggested
+                ambiguous_subject = web_ambiguous
+                pending_query = user_query
     else:
         kept_docs = all_web_docs[:3]
         evidence_status = "DISABLED"
@@ -957,6 +1102,8 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         risk_level,
     )
 
+    web_outcome = "web_context_found" if retrieved_context else "web_miss"
+
     return {
         "retrieved_context": retrieved_context,
         "context_sources": context_sources,
@@ -966,6 +1113,10 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         "evidence_note": evidence_note,
         "risk_level": risk_level,
         "show_risk_badge": search_domain != "nutrition",
+        "suggested_subject": suggested_subject,
+        "pending_query": pending_query,
+        "ambiguous_subject": ambiguous_subject,
+        "routing_trace": trace + [f"web_search_tool -> {web_outcome} (status={evidence_status})"],
     }
     
 def safe_refusal_node(state: AgentState) -> dict:
@@ -985,8 +1136,16 @@ def safe_refusal_node(state: AgentState) -> dict:
         
     query = state.get("user_query", "")
     is_safe = state.get("is_safe", True)
-    risk_level = state.get("risk_level", "low")
-    
+    risk_level = str(state.get("risk_level") or "LOW").upper()
+    is_online = bool(state.get("is_online", False))
+    suggested_subject = state.get("suggested_subject")
+    ambiguous_subject = bool(state.get("ambiguous_subject", False))
+    trace = state.get("routing_trace", []) or []
+
+    disclaimer = (
+        "\n\n*Disclaimer: I am an AI medical assistant for educational and informational "
+        "purposes only. Always consult a qualified healthcare provider for medical emergencies.*"
+    )
 
     # Case 1: Flagged by Safety/Guardrail Policy (Code, Malicious, Non-Medical)
     if not is_safe or risk_level == "BLOCKED":
@@ -995,24 +1154,67 @@ def safe_refusal_node(state: AgentState) -> dict:
             "or execute programming code, technical scripts, or non-medical software tasks.\n\n"
             "Please feel free to ask any health, medical, or clinical questions!"
         )
-    
-    # Case 2: Legitimate medical query, but missing from local offline KB
+        source_label = "System Safety Exclusion Guard"
+
+    # Case 2: Single unambiguous close condition match found -> ask confirmation
+    elif suggested_subject:
+        refusal_text = (
+            f"I could not find verified clinical evidence for '{query}'. "
+            f"Did you mean **{suggested_subject}**?"
+        )
+        return {
+            "agent_response": refusal_text + disclaimer,
+            "context_sources": ["System Subject Clarification Guard"],
+            "clinical_subject": None,
+            "followup_pending": True,
+            "suggested_subject": suggested_subject,
+            "pending_query": state.get("pending_query") or query,
+            "ambiguous_subject": False,
+            "routing_trace": trace + [f"safe_refusal -> suggest({suggested_subject})"],
+        }
+
+    # Case 3: Multiple close condition matches -> ask user to clarify without guessing
+    elif ambiguous_subject:
+        refusal_text = (
+            f"I could not find an exact clinical match for '{query}', and multiple conditions "
+            "resemble your term. Please clarify the exact condition name you would like me to look up."
+        )
+        return {
+            "agent_response": refusal_text + disclaimer,
+            "context_sources": ["System Subject Clarification Guard"],
+            "clinical_subject": None,
+            "followup_pending": False,
+            "suggested_subject": None,
+            "pending_query": None,
+            "ambiguous_subject": True,
+            "routing_trace": trace + ["safe_refusal -> ambiguous_subject"],
+        }
+
+    # Case 4: Legitimate medical query, but online + local verification found no sufficient evidence
+    elif is_online:
+        refusal_text = (
+            f"I could not retrieve sufficient verified clinical documentation for '{query}' "
+            "from my local knowledge base or trusted institutional medical sources. "
+            "For your safety, I cannot provide clinical guidance without verified references."
+        )
+        source_label = "System Online Evidence Verification Guard"
+
+    # Case 5: Legitimate medical query, missing from local offline KB
     else:
         refusal_text = (
             f"I currently do not have the verified institutional clinical documentation for '{query}' "
             "stored in my offline knowledge base. For your safety, I am restricted from providing "
             "guidance without verified local references."
         )
-
-    # Standard medical disclaimer suffix
-    disclaimer = (
-        "\n\n*Disclaimer: I am an AI medical assistant for educational and informational "
-        "purposes only. Always consult a qualified healthcare provider for medical emergencies.*"
-    )
+        source_label = "System Offline Protection Layer"
 
     return {
         "agent_response": refusal_text + disclaimer,
-        "context_sources": ["System Safety Exclusion Guard"] if not is_safe else ["System Offline Protection Layer"]
+        "context_sources": [source_label],
+        "followup_pending": False,
+        "suggested_subject": None,
+        "pending_query": None,
+        "ambiguous_subject": False,
     }
     
 
@@ -1026,6 +1228,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
     logger.info("=== [Node: MediQwen Response Generation] ===")
 
     # 1. Extract & Normalize State Parameters
+    active_skill = "none"
     user_query = state.get("user_query", "").strip()
     retrieved_context = state.get("retrieved_context", []) or []
     dialog_state = str(state.get("dialog_state", "chat")).lower().strip()
@@ -1053,6 +1256,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             "generation_success": True,
             "generation_error": None,
             "generation_latency_ms": 0.0,
+            "active_skill": active_skill,
         }
         
 
@@ -1090,6 +1294,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             "generation_success": False,
             "generation_error": "Missing approved clinical context",
             "generation_latency_ms": 0.0,
+            "active_skill": active_skill,
         }
 
     # 3. Base64 Image Preparation
@@ -1104,27 +1309,42 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
 
     # 4. Base System Identity
     base_system_prompt = """
-You are MediQwen, an evidence-grounded clinical AI assistant.
+    You are MediQwen, an evidence-grounded clinical AI assistant.
 
-Your role is to assist with health-related questions and clinical information.
+    Your role is to assist with health-related questions and clinical information.
 
-System safety, risk classification, routing decisions, and guardrails are authoritative.
-""".strip()
+    System safety, risk classification, routing decisions, and guardrails are authoritative.
+    """.strip()
 
     # 5. Dynamic Skill Selection
     active_skill_prompt = ""
 
     if dialog_state == "chat":
-        active_skill_prompt = load_skill("casual_chat")
+        active_skill = "casual_chat"
+        active_skill_prompt = load_skill(active_skill)
     elif dialog_state == "multimodal_triage":
-        active_skill_prompt = load_skill("multimodal_triage")
+        active_skill = "multimodal_triage"
+        active_skill_prompt = load_skill(active_skill)
     elif requires_retrieval:
-        active_skill_prompt = load_skill("evidence_synthesis")
-        if state.get("evidence_note"):
-            active_skill_prompt += f"\n\nEVIDENCE GAP: {state['evidence_note']}"
+        active_skill = "evidence_synthesis"
+        active_skill_prompt = load_skill(active_skill)
+        gap = state.get("evidence_note") or (
+            state.get("evidence_reason")
+            if state.get("evidence_status") == PARTIAL
+            else None
+        )
+        if gap:
+            active_skill_prompt += f"\n\nEVIDENCE GAP: {gap}"
     elif dialog_state == "clinical":
-        active_skill_prompt = load_skill("clinical_triage")
+        active_skill = "clinical_triage"
+        active_skill_prompt = load_skill(active_skill)
 
+    logger.info(
+        "🎯 Selected LLM Skill: [%s] | dialog_state=%s | requires_retrieval=%s",
+        active_skill,
+        dialog_state,
+        requires_retrieval,
+    )
     # 6. Format Retrieved Evidence
     context_str = ""
     if retrieved_context:
@@ -1291,6 +1511,7 @@ System safety, risk classification, routing decisions, and guardrails are author
             "generation_success": True,
             "generation_error": None,
             "generation_latency_ms": generation_latency_ms,
+            "active_skill": active_skill,
         }
 
     except Exception as err:
@@ -1339,4 +1560,5 @@ System safety, risk classification, routing decisions, and guardrails are author
             "generation_success": False,
             "generation_error": str(err),
             "generation_latency_ms": generation_latency_ms,
+            "active_skill": active_skill,
         }

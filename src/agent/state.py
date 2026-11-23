@@ -3,7 +3,7 @@
 from typing import TypedDict, List, Dict, Any, Optional
 
 
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     """
     State tracking schema passed between nodes in the MediQwen LangGraph network.
     """
@@ -18,8 +18,12 @@ class AgentState(TypedDict):
     dialog_state: str                       # Active state: 'chat', 'multimodal_triage', 'clinical', 'closing', 'blocked'
     requires_retrieval: bool                # Decoupled flag: True strictly when clinical knowledge retrieval is requested
     clinical_subject: Optional[str]         # Extracted concept (e.g., 'urticaria', 'eczema') to resolve multi-turn queries
+    suggested_subject: Optional[str]        # Suggested subject from KB or fallback search when original query is rejected
+    pending_query: Optional[str]            # Deferred query string awaiting user confirmation for RAG retrieval
+    ambiguous_subject: bool                 # True if multiple close matches exist for a rejected query topic
     followup_pending: bool                  # Tracks if assistant offered choices on Turn 1 awaiting user response
     is_affirmation_response: bool           # Preserves pre-populated option menus in run_qwen_generation
+    is_followup: bool                       # Turn continues the active clinical context (set every turn by Dialogue Manager; read by risk classifier)
 
     # 3. Calculated Safety, Scope & Triage Parameters
     scope: str                              # Classified scope: 'MEDICAL', 'NUTRITION', 'CASUAL', 'OUT_OF_SCOPE'
@@ -52,10 +56,10 @@ class AgentState(TypedDict):
     total_graph_latency_ms: float           # Total end-to-end graph execution time
     generation_success: bool                # Flag indicating whether LLM generation completed successfully
     generation_error: Optional[str]         # Error message string if LLM generation failed
+    active_skill: Optional[str]             # Name of the active skill
 
     # 7. Stage 1 Multimodal Subject Extraction Fields
     tentative_subject: Optional[str]
     subject_confidence: Optional[str]
     visual_extraction_latency_ms: Optional[float]
     image_validation_status: Optional[str]
-     
