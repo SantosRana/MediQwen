@@ -2,9 +2,17 @@
 
 from dataclasses import dataclass
 import re
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
-from config.settings import NON_TOPIC_WORDS, _SCAFFOLD_WORDS, TOKEN_REGEX, ALLERGY_KEYWORDS
+from config.settings import (
+    ALLERGY_KEYWORDS,
+    NON_ENTITY_PREDICATE_WORDS,
+    NON_TOPIC_WORDS,
+    PRONOUN_RE,
+    TOKEN_REGEX,
+    _SCAFFOLD_WORDS,
+)
+
 from tools.text_utils import (
     _scaffold_tokens,
     _tokens,
@@ -12,121 +20,215 @@ from tools.text_utils import (
     normalize_query,
 )
 
-_INTENT_PATTERNS = [
-    ("treatment",     r"\b(?:treat\w*|cure[sd]?|curing|manag(?:e|ing|ement)|remed(?:y|ies)|relie(?:f|ve|ving)|medications?|medicines?|ointments?|creams?)\b"),
-    ("causes",        r"\b(?:caus(?:e|es|ed|ing)|trigger\w*|reasons?|why|what (?:could|might|may) be|what(?:'s| is) (?:this|that|it|wrong))\b"),
-    ("symptoms",      r"\b(?:symptoms?|signs?)\b"),
-    ("diagnosis",     r"\b(?:diagnos\w*|tests?|testing|screening|investigations?|work[- ]?up)\b"),
-    ("prevention",    r"\b(?:prevent\w*)\b"),
-    ("complications", r"\bcomplications?\b"),
-    ("side_effects",  r"\bside effects?\b"),
-    ("risks",         r"\b(?:risks?|risk factors?)\b"),
-    ("guidelines",    r"\b(?:guidelines?|recommendations?|evidence[- ]based)\b"),
-    ("prognosis",     r"\b(?:prognos\w*|outlook|life expectancy|how long (?:does|do|will))\b"),
-    ("urgency",       r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)(?: (?:a|the) (?:doctor|gp|physician|specialist))?|what (?:should i do|to do)|what do i do)\b"),
-    ("recommended_intake",
-        r"\b(?:"
-        r"how much|"
-        r"how many|"
-        r"daily intake|"
-        r"recommended intake|"
-        r"recommended amount|"
-        r"recommended daily|"
-        r"per day|"
-        r"daily requirement|"
-        r"adequate intake|"
-        r"dosage"
-        r")\b",
+@dataclass(frozen=True)
+class IntentSpec:
+    pattern: str
+    display_order: int
+    label: str
+    local_keyword: str
+    web_template: str
+    standalone_web_template: str
+    header_terms: Tuple[str, ...]
+
+
+# Insertion order = detection priority; display_order = label join order.
+INTENT_SPECS: Dict[str, IntentSpec] = {
+    "treatment": IntentSpec(
+        pattern=r"\b(?:treat\w*|cure[sd]?|curing|manag(?:e|ing|ement)|remed(?:y|ies)|relie(?:f|ve|ving)|medications?|medicines?|ointments?|creams?)\b",
+        display_order=5,
+        label="treatment",
+        local_keyword="treatment",
+        web_template="{subject}{loc} treatment",
+        standalone_web_template="treatment for {topic}",
+        header_terms=("treatment", "management", "home care", "home remed", "therap", "relief", "what to do", "pharmacist", "managing", "cure"),
     ),
-]
-_INTENT_REGEX = {name: re.compile(pat) for name, pat in _INTENT_PATTERNS}
-
-_DISPLAY_ORDER = (
-    "symptoms",
-    "causes",
-    "diagnosis",
-    "treatment",
-    "prevention",
-    "complications",
-    "prognosis",
-    "side_effects",
-    "risks",
-    "guidelines",
-    "urgency",
-    "recommended_intake",
-)
-
-_INTENT_LABELS = {
-    "causes":             "possible causes",
-    "symptoms":           "symptoms",
-    "diagnosis":          "diagnosis and testing",
-    "treatment":          "treatment",
-    "prevention":         "prevention",
-    "complications":      "complications",
-    "prognosis":          "outlook",
-    "side_effects":       "side effects",
-    "risks":              "risk factors",
-    "guidelines":         "clinical guidelines",
-    "urgency":            "when to see a doctor",
-    "recommended_intake": "recommended daily intake",
+    "causes": IntentSpec(
+        pattern=r"\b(?:caus(?:e|es|ed|ing)|trigger\w*|reasons?|why|what (?:could|might|may) be|what(?:'s| is) wrong with)\b",
+        display_order=2,
+        label="possible causes",
+        local_keyword="causes",
+        web_template="possible causes of {subject}{loc}",
+        standalone_web_template="causes of {topic}",
+        header_terms=("cause", "trigger", "etiolog", "transmission", "risk factor", "why", "who gets", "how it happens"),
+    ),
+    "symptoms": IntentSpec(
+        pattern=r"\b(?:symptoms?|signs?)\b",
+        display_order=1,
+        label="symptoms",
+        local_keyword="symptoms",
+        web_template="{subject}{loc} symptoms",
+        standalone_web_template="{topic} symptoms",
+        header_terms=("symptom", "sign", "clinical presentation", "presentation", "what to look for"),
+    ),
+    "diagnosis": IntentSpec(
+        pattern=r"\b(?:diagnos\w*|tests?|testing|screening|investigations?|work[- ]?up)\b",
+        display_order=4,
+        label="diagnosis and testing",
+        local_keyword="diagnosis",
+        web_template="{subject}{loc} diagnosis and testing",
+        standalone_web_template="how is {topic} diagnosed",
+        header_terms=("diagnos", "testing", "tests", "evaluation", "assessment"),
+    ),
+    "prevention": IntentSpec(
+        pattern=r"\b(?:prevent\w*)\b",
+        display_order=8,
+        label="prevention",
+        local_keyword="prevention",
+        web_template="{subject}{loc} prevention",
+        standalone_web_template="how to prevent {topic}",
+        header_terms=("prevent", "risk reduction", "self care", "self-care", "lifestyle", "vaccin"),
+    ),
+    "complications": IntentSpec(
+        pattern=r"\bcomplications?\b",
+        display_order=12,
+        label="complications",
+        local_keyword="complications",
+        web_template="{subject}{loc} complications",
+        standalone_web_template="complications of {topic}",
+        header_terms=("complication", "sequela", "long-term effect", "long term effect"),
+    ),
+    "side_effects": IntentSpec(
+        pattern=r"\bside effects?\b",
+        display_order=14,
+        label="side effects",
+        local_keyword="side effects",
+        web_template="{subject}{loc} side effects",
+        standalone_web_template="side effects of {topic}",
+        header_terms=("side effect", "adverse"),
+    ),
+    "risks": IntentSpec(
+        pattern=r"\b(?:risks?|risk factors?)\b",
+        display_order=15,
+        label="risk factors",
+        local_keyword="risk factors",
+        web_template="{subject}{loc} risk factors",
+        standalone_web_template="risk factors for {topic}",
+        header_terms=("risk factor", "risks"),
+    ),
+    "guidelines": IntentSpec(
+        pattern=r"\b(?:guidelines?|recommendations?|evidence[- ]based)\b",
+        display_order=16,
+        label="clinical guidelines",
+        local_keyword="guidelines",
+        web_template="{subject}{loc} clinical guidelines",
+        standalone_web_template="clinical guidelines for {topic}",
+        header_terms=("guideline", "recommendation"),
+    ),
+    "prognosis": IntentSpec(
+        pattern=r"\b(?:prognos\w*|outlook|life expectancy|how long (?:does|do|will))\b",
+        display_order=13,
+        label="outlook",
+        local_keyword="outlook",
+        web_template="{subject}{loc} prognosis and outlook",
+        standalone_web_template="{topic} prognosis",
+        header_terms=("outlook", "duration", "prognos", "recovery"),
+    ),
+    "urgency": IntentSpec(
+        pattern=r"\b(?:serious|dangerous|urgent|emergency|worr(?:y|ied|ying)|see a doctor|should i (?:go|see)(?: (?:a|the) (?:doctor|gp|physician|specialist))?|what (?:should i do|to do)|what do i do)\b",
+        display_order=17,
+        label="when to see a doctor",
+        local_keyword="when to seek medical care",
+        web_template="{subject}{loc} when to see a doctor",
+        standalone_web_template="{topic} when to seek medical care",
+        header_terms=("when to", "seek", "see a doctor", "warning", "red flag", "emergency", "urgent", "first aid"),
+    ),
+    "interactions": IntentSpec(
+        pattern=r"\binteractions?\b",
+        display_order=10,
+        label="interactions",
+        local_keyword="interactions",
+        web_template="{subject}{loc} interactions",
+        standalone_web_template="{topic} interactions",
+        header_terms=("interaction", "drug interaction", "food interaction"),
+    ),
+    "contraindications": IntentSpec(
+        pattern=r"\bcontraindications?\b",
+        display_order=11,
+        label="contraindications",
+        local_keyword="contraindications",
+        web_template="{subject}{loc} contraindications",
+        standalone_web_template="{topic} contraindications",
+        header_terms=("contraindication", "who should not", "who cannot", "do not take", "do not use", "warnings and precautions"),
+    ),
+    "function": IntentSpec(
+        pattern=r"\b(?:functions?|roles?|importance|purpose|benefits?)\b",
+        display_order=7,
+        label="function and importance",
+        local_keyword="function role importance",
+        web_template="{subject}{loc} function and role",
+        standalone_web_template="function and role of {topic}",
+        header_terms=("function", "role", "importance", "what it does", "why you need", "benefits"),
+    ),
+    "deficiency": IntentSpec(
+        pattern=r"\b(?:deficien\w*|insufficien\w*|lack of|low levels?)\b",
+        display_order=3,
+        label="deficiency",
+        local_keyword="deficiency",
+        web_template="{subject}{loc} deficiency",
+        standalone_web_template="{topic} deficiency",
+        header_terms=("deficien", "insufficien", "low level", "lack of", "not enough"),
+    ),
+    "uses": IntentSpec(
+        pattern=r"\b(?:uses?|used for)\b",
+        display_order=6,
+        label="uses",
+        local_keyword="uses",
+        web_template="{subject}{loc} uses",
+        standalone_web_template="uses of {topic}",
+        header_terms=("uses", "used for", "what is it used for", "indication"),
+    ),
+    "nutrition": IntentSpec(
+        pattern=r"\b(?:calories?|nutrients?|nutritional value)\b",
+        display_order=9,
+        label="calories and nutrients",
+        local_keyword="calories nutrients",
+        web_template="{subject}{loc} calories and nutrients",
+        standalone_web_template="{topic} calories and nutritional value",
+        header_terms=("nutrition", "calorie", "nutrient", "nutritional value", "food sources", "sources of"),
+    ),
+    "recommended_intake": IntentSpec(
+        pattern=(
+            r"\b(?:"
+            r"how much|how many|daily intake|recommended intake|"
+            r"recommended amount|recommended daily|per day|"
+            r"daily requirement|adequate intake|dosages?|doses?"
+            r")\b"
+        ),
+        display_order=18,
+        label="recommended daily intake",
+        local_keyword="recommended intake",
+        web_template="{subject}{loc} recommended daily intake",
+        standalone_web_template="{topic} recommended daily intake",
+        header_terms=(
+            "recommended intake", "recommended dietary allowance", "recommended daily",
+            "adequate intake", "how much", "daily requirement", "dosage",
+            "intake", "recommended dose", "how much per day",
+        ),
+    ),
 }
 
-_WEB_TEMPLATES = {
-    "causes":             "possible causes of {subject}{loc}",
-    "symptoms":           "{subject}{loc} symptoms",
-    "diagnosis":          "{subject}{loc} diagnosis and testing",
-    "treatment":          "{subject}{loc} treatment",
-    "prevention":         "{subject}{loc} prevention",
-    "complications":      "{subject}{loc} complications",
-    "prognosis":          "{subject}{loc} prognosis and outlook",
-    "side_effects":       "{subject}{loc} side effects",
-    "risks":              "{subject}{loc} risk factors",
-    "guidelines":         "{subject}{loc} clinical guidelines",
-    "urgency":            "{subject}{loc} when to see a doctor",
-    "recommended_intake": "{subject}{loc} recommended daily intake",
+_INTENT_REGEX = {name: re.compile(spec.pattern) for name, spec in INTENT_SPECS.items()}
+INTENT_HEADER_REGEX = {
+    name: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in spec.header_terms) + ")", re.IGNORECASE)
+    for name, spec in INTENT_SPECS.items()
 }
 
 _WEB_PAIR_TEMPLATES = {
-    frozenset({"causes", "symptoms"}):        "{subject}{loc} possible causes and symptoms",
-    frozenset({"treatment", "causes"}):       "{subject}{loc} causes and treatment",
+    frozenset({"causes", "symptoms"}):                "{subject}{loc} possible causes and symptoms",
+    frozenset({"treatment", "causes"}):               "{subject}{loc} causes and treatment",
     frozenset({"treatment", "symptoms"}):     "{subject}{loc} symptoms and treatment",
-    frozenset({"causes", "urgency"}):         "{subject}{loc} possible causes and when to see a doctor",
-    frozenset({"symptoms", "prevention"}):    "{subject}{loc} symptoms and prevention",
-    frozenset({"treatment", "prevention"}):   "{subject}{loc} treatment and prevention",
-    frozenset({"diagnosis", "treatment"}):    "{subject}{loc} diagnosis and treatment",
-    frozenset({"symptoms", "complications"}): "{subject}{loc} symptoms and complications",
-    frozenset({"causes", "risks"}):           "{subject}{loc} causes and risk factors",
-    frozenset({"diagnosis", "guidelines"}):   "{subject}{loc} diagnosis guidelines",
-}
-
-_STANDALONE_WEB_TEMPLATES = {
-    "symptoms":           "{topic} symptoms",
-    "causes":             "causes of {topic}",
-    "diagnosis":          "how is {topic} diagnosed",
-    "prognosis":          "{topic} prognosis",
-    "treatment":          "treatment for {topic}",
-    "prevention":         "how to prevent {topic}",
-    "complications":      "complications of {topic}",
-    "side_effects":       "side effects of {topic}",
-    "risks":              "risk factors for {topic}",
-    "guidelines":         "clinical guidelines for {topic}",
-    "urgency":            "{topic} when to seek medical care",
-    "recommended_intake": "{topic} recommended daily intake",
-}
-
-_LOCAL_INTENT_KEYWORD = {
-    "treatment":          "treatment",
-    "causes":             "causes",
-    "symptoms":           "symptoms",
-    "diagnosis":          "diagnosis",
-    "prognosis":          "outlook",
-    "prevention":         "prevention",
-    "complications":      "complications",
-    "side_effects":       "side effects",
-    "risks":              "risk factors",
-    "guidelines":         "guidelines",
-    "urgency":            "when to seek medical care",
-    "recommended_intake": "recommended intake",
+    frozenset({"causes", "urgency"}):                 "{subject}{loc} possible causes and when to see a doctor",
+    frozenset({"symptoms", "prevention"}):            "{subject}{loc} symptoms and prevention",
+    frozenset({"treatment", "prevention"}):           "{subject}{loc} treatment and prevention",
+    frozenset({"diagnosis", "treatment"}):            "{subject}{loc} diagnosis and treatment",
+    frozenset({"symptoms", "complications"}):         "{subject}{loc} symptoms and complications",
+    frozenset({"causes", "risks"}):                   "{subject}{loc} causes and risk factors",
+    frozenset({"diagnosis", "guidelines"}):           "{subject}{loc} diagnosis guidelines",
+    frozenset({"symptoms", "deficiency"}):            "{subject}{loc} deficiency symptoms",
+    frozenset({"causes", "deficiency"}):              "{subject}{loc} deficiency causes",
+    frozenset({"side_effects", "interactions"}):      "{subject}{loc} side effects and interactions",
+    frozenset({"interactions", "contraindications"}): "{subject}{loc} interactions and contraindications",
+    frozenset({"nutrition", "deficiency"}):           "{subject}{loc} nutrition and deficiency",
 }
 
 _BODY_PARTS = (
@@ -173,24 +275,28 @@ def mentions_subject(text: str, subject: Optional[str]) -> bool:
     return bool(s) and re.search(rf"\b{re.escape(s)}\b", text, flags=re.IGNORECASE) is not None
 
 
+def _clean_quotes(text: str) -> str:
+    return text.replace("\u2018", "'").replace("\u2019", "'")
+
+
 def _join_intent_labels(intents: Tuple[str, ...]) -> str:
-    ordered = sorted(intents, key=_DISPLAY_ORDER.index)
-    return " and ".join(_INTENT_LABELS[n] for n in ordered)
+    ordered = sorted(intents, key=lambda n: INTENT_SPECS[n].display_order)
+    return " and ".join(INTENT_SPECS[n].label for n in ordered)
 
 
 def _is_relational(query: str) -> bool:
     """Detects if content words exist on both outer sides of intent match(es)."""
-    q = re.sub(r"[\u2018\u2019']", "'", query.lower())
+    q = _clean_quotes(query.lower())
     for rx in _INTENT_REGEX.values():
         q = rx.sub("|", q)
     segs = q.split("|")
     return len(segs) > 1 and bool(_scaffold_tokens(segs[0])) and bool(_scaffold_tokens(segs[-1]))
 
-
 def _extract_intents(
     query_lower: str,
     scope: Optional[str] = None,
     limit: int = 3,
+    include_intake: bool = False,
 ) -> Tuple[str, ...]:
     is_nutrition = (
         scope.upper() == "NUTRITION"
@@ -200,7 +306,7 @@ def _extract_intents(
     intents = []
     for name, rx in _INTENT_REGEX.items():
         if name == "recommended_intake" and not (
-            is_nutrition or _EXPLICIT_INTAKE_RE.search(query_lower)
+            include_intake or is_nutrition or _EXPLICIT_INTAKE_RE.search(query_lower)
         ):
             continue
         if rx.search(query_lower):
@@ -215,9 +321,9 @@ def _normalize_web_search_terms(query: str) -> str:
     return query
 
 
-def _extract_standalone_topic(intent: QueryIntent) -> Optional[str]:
+def extract_standalone_topic(intent: QueryIntent) -> Optional[str]:
     """Isolates the core topic token from a standalone query by stripping intent keywords and scaffold words."""
-    q = re.sub(r"[\u2018\u2019']", "'", intent.user_query.lower())
+    q = _clean_quotes(intent.user_query.lower())
     for rx in _INTENT_REGEX.values():
         q = rx.sub(" ", q)
     if "recommended_intake" in intent.intents:
@@ -291,8 +397,7 @@ def resolve_query_intent(
     """
     user_query = (user_query or "").strip()
     subject = (clinical_subject or "").strip() or None
-    q = user_query.lower().replace("\u2019", "'").replace("\u2018", "'")
-
+    q = _clean_quotes(user_query.lower())
     location = _extract_location(q)
     if location and subject and _location_redundant(location, subject):
         location = None
@@ -309,7 +414,7 @@ def resolve_query_intent(
 
 def build_standalone_web_query(intent: QueryIntent) -> str:
     """Generates a web query when clinical_subject is None."""
-    topic = _extract_standalone_topic(intent)
+    topic = extract_standalone_topic(intent)
     if not topic:
         return ""
 
@@ -320,7 +425,7 @@ def build_standalone_web_query(intent: QueryIntent) -> str:
     elif len(intent.intents) >= 2:
         query = f"{topic} {_join_intent_labels(intent.intents)}"
     else:
-        query = _STANDALONE_WEB_TEMPLATES[intent.intents[0]].format(topic=topic)
+        query = INTENT_SPECS[intent.intents[0]].standalone_web_template.format(topic=topic)
 
     return _normalize_web_search_terms(query)
 
@@ -335,7 +440,7 @@ def build_local_query(intent: QueryIntent) -> str:
     query = normalize_query(raw)
     for name in intent.intents:
         if not _INTENT_REGEX[name].search(query):
-            query = f"{query} {_LOCAL_INTENT_KEYWORD[name]}".strip()
+            query = f"{query} {INTENT_SPECS[name].local_keyword}".strip()
     return query
 
 
@@ -365,8 +470,8 @@ def build_web_query(intent: QueryIntent) -> str:
     if pair:
         return pair.format(subject=subj_loc, loc="")
 
-    if len(intent.intents) == 1 and intent.intents[0] in _WEB_TEMPLATES:
-        return _WEB_TEMPLATES[intent.intents[0]].format(subject=subj_loc, loc="")
+    if len(intent.intents) == 1 and intent.intents[0] in INTENT_SPECS:
+        return INTENT_SPECS[intent.intents[0]].web_template.format(subject=subj_loc, loc="")
 
     return f"{subj_loc} {_join_intent_labels(intent.intents)}"
 
@@ -385,12 +490,70 @@ def resolve_search_domain(intent: QueryIntent) -> str:
 
     return detect_search_domain(probe)
 
+_POSSESSIVE_ITS_RE = re.compile(r"\bits\s+([^?.!]+)", re.IGNORECASE)
+_TARGETLESS_ATTR_Q_RE = re.compile(
+    r"^\s*(what\s+(?:is|are)\s+(?:the\s+)?[^?.!]+?)(\??)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_topic(query_lower: str) -> bool:
+    """True when the query names a concrete entity outside intent, scaffold, and predicate words."""
+    q = _clean_quotes(query_lower)
+    for rx in _INTENT_REGEX.values():
+        q = rx.sub(" ", q)
+    q = _INTAKE_SCAFFOLD_RE.sub(" ", q)
+    tokens = [
+        t for t in _scaffold_tokens(q)
+        if t not in NON_TOPIC_WORDS and t not in NON_ENTITY_PREDICATE_WORDS
+    ]
+    return bool(tokens)
+
 
 def is_usable_subject(subject: str, max_words: int = 5) -> bool:
     """Guards dynamically extracted subjects against generic or intent-only captures."""
     s = (subject or "").lower().strip()
     if not s or len(s.split()) > max_words:
         return False
-    if any(rx.search(s) for rx in _INTENT_REGEX.values()):
-        return False
-    return any(t not in NON_TOPIC_WORDS for t in _scaffold_tokens(s))
+    return _has_explicit_topic(s)
+
+
+def merge_clarification_query(pending_query: str, entity_reply: str) -> Optional[Tuple[str, str]]:
+    """
+    Combine a stored unanchored query with the user's entity reply into natural phrasing.
+    Example: 'What are its side effects?' + 'Amoxicillin' -> 'What are the side effects of Amoxicillin?'
+    """
+    entity = re.sub(
+        r"^\s*(?:for|about|of|regarding|it's|its|it is)\s+",
+        "",
+        entity_reply.strip(),
+        flags=re.IGNORECASE,
+    ).rstrip(".!? ").strip()
+
+    if not entity or not is_usable_subject(entity):
+        return None
+
+    if _extract_intents(entity.lower(), include_intake=True):
+        return None
+
+    pq = pending_query.strip()
+
+    # 1. Possessive "its <noun phrase>" -> "the <noun phrase> of <entity>"
+    if _POSSESSIVE_ITS_RE.search(pq):
+        resolved = _POSSESSIVE_ITS_RE.sub(
+            lambda m: f"the {m.group(1).strip()} of {entity}",
+            pq,
+            count=1,
+        )
+        resolved = re.sub(r"\bwhat is the (uses)\b", r"What are the \1", resolved, flags=re.IGNORECASE)
+    # 2. Objective/subject pronouns ("doses of it?", "What should I do about this?")
+    elif PRONOUN_RE.search(pq):
+        resolved = PRONOUN_RE.sub(entity, pq, count=1)
+    # 3. Targetless attribute question ("What are the symptoms?")
+    elif _TARGETLESS_ATTR_Q_RE.match(pq):
+        resolved = _TARGETLESS_ATTR_Q_RE.sub(rf"\1 of {entity}\2", pq)
+    # 4. Bare attribute fragment ("symptoms?", "dosage?")
+    else:
+        resolved = f"{entity} {pq}"
+
+    return resolved, entity

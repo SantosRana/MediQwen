@@ -19,7 +19,7 @@ from config.settings import (
     CHROMA_COLLECTION_NAME,
     EMBEDDING_MODEL
 )
-from models.embeddings import get_shared_embeddings, normalize_vectors
+from models.embeddings import get_shared_embeddings
 from dataclasses import asdict
 from rag.knowledge_base import MedicalChunk
 

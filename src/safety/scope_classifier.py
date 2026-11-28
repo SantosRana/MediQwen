@@ -4,43 +4,31 @@ Semantic scope classifier using BGE embeddings + cosine prototype matching.
 The classifier uses the same embedding backend and SCOPE_PROTOTYPES
 validated in notebooks/04_scope_classifier.ipynb.
 
-Architecture:
-    User Query
-        |
-    BGE Scope Classifier           -> bge_scope / bge_decision (never overwritten)
-        |
-    Deterministic gate (priority order, see classify_scope_with_gate)
-        |
-    scope  (final)  +  is_followup / mentions_condition / mentions_active_subject
+Responsibility Split:
+    BGEScopeClassifier         -> Semantic domain scoring (MEDICAL / NUTRITION / CASUAL / OUT_OF_SCOPE)
+    _subject_is_live()         -> Whether a previous subject is active under dialogue-state rules
+    detect_followup()          -> Whether the current query continues that active subject
+    _resolve_followup_target() -> Which active domain (MEDICAL or NUTRITION) a live follow-up uses
+    _has_identifiable_subject()-> Whether a standalone query identifies a concrete medical subject/symptom
+    _needs_clarification()     -> Structural retrieval guard after considering has_resolved_context
 
-This module intentionally does NOT use an LLM or a separate Context Resolver
-agent. Follow-ups are resolved from state the Dialogue Manager already owns
-(clinical_subject, previous_state, followup_pending, last_scope).
-
-Thresholds should be re-tuned in the notebook before changing them here.
-
-Layering: guardrails.py hard-blocks code, injection, self-harm and restricted
-requests before this module runs. This module only routes (MEDICAL / NUTRITION /
-CASUAL / OUT_OF_SCOPE). Its technical override is a thin safety net so a stale
-clinical_subject cannot capture an obviously technical query.
+This module only routes (MEDICAL / NUTRITION /CASUAL / OUT_OF_SCOPE).
 """
 
 import logging
 import re
 import time
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional
 
 import numpy as np
 
 from config.settings import (
-    ALLERGY_KEYWORDS,
     MEDICAL_SUBJECT_PATTERNS,
     NON_TOPIC_WORDS,
     NUTRITION_KEYWORDS,
-    TOKEN_REGEX,
 )
 from models.embeddings import get_shared_embeddings, normalize_vectors
-from tools.intent_resolver import _INTENT_REGEX, mentions_subject
+from tools.intent_resolver import mentions_subject
 from tools.text_utils import _scaffold_tokens, _tokens
 
 logger = logging.getLogger("mediqwen_scope_classifier")
@@ -48,42 +36,32 @@ logger = logging.getLogger("mediqwen_scope_classifier")
 CONFIDENCE_THRESHOLD = 0.50
 MARGIN_THRESHOLD = 0.05
 
-# Lowest BGE score at which an UNCERTAIN MEDICAL/NUTRITION guess is trusted
-# instead of falling back to CASUAL. PLACEHOLDER: tune in the notebook.
-UNCERTAIN_FLOOR = 0.40
-
-# A query longer than this is never "elliptical" (too much content to be a bare follow-up).
+# A query longer than this is never treated as a bare elliptical fragment.
 FOLLOWUP_MAX_WORDS = 8
 
-# dialog_state values in which an existing clinical_subject is still "live".
+# dialog_state values in which an existing clinical_subject is live.
 LIVE_SUBJECT_STATES = {"clinical", "multimodal_triage"}
 
-CLINICAL_SCOPES = ("MEDICAL", "NUTRITION")
-
-# Clinical-only intent keys reused from intent_resolver (excludes broad words like "why" or "serious").
-_CLINICAL_INTENT_KEYS = ("treatment", "diagnosis", "side_effects", "complications", "prognosis")
-_CLINICAL_INTENT_RES = tuple(_INTENT_REGEX[k] for k in _CLINICAL_INTENT_KEYS)
-
-# Scope prototypes
+# Scope prototypes (balanced: 20 per class)
 SCOPE_PROTOTYPES = {
     "MEDICAL": [
         "What are the treatment options for this condition?",
         "What could be causing this symptom?",
         "Why does my skin itch?",
         "Should I see a doctor?",
-        "What are the warning signs?",
-        "How can I manage this condition?",
-        "What medications are commonly used?",
+        "What are the warning signs of stroke?",
+        "How can I manage this infection?",
+        "What medications and preventive measures are commonly used?",
         "Is this symptom serious?",
         "What can I do to relieve these symptoms?",
-        "What are the possible causes?",
-        "How is this diagnosed?",
+        "What are the possible causes of Cholesterol?",
+        "How is this disease diagnosed?",
         "What are the complications of this illness?",
         "When should I seek medical help?",
         "What are the side effects of this medication?",
         "How can I prevent this condition from worsening?",
-        "How can i cure this condition?",
-        "What are the home remedies for this symptom?",
+        "How can I cure this wound?",
+        "What are the home remedies for common colds?",
         "What is high blood pressure?",
         "What is diabetes?",
         "What are the symptoms of a heart attack?",
@@ -105,6 +83,10 @@ SCOPE_PROTOTYPES = {
         "What are the best sources of vitamin C?",
         "Importance of hydration and drinking water.",
         "What are the important sources of zinc?",
+        "What is the function of vitamin D in the body?",
+        "How much fiber should I get per day?",
+        "What are good food sources of iron and calcium?",
+        "What are the nutritional benefits of whole grains?",
     ],
     "CASUAL": [
         "How are you?",
@@ -115,7 +97,7 @@ SCOPE_PROTOTYPES = {
         "What's something fun to talk about?",
         "Can we have a conversation?",
         "Hello",
-        "Hy there",
+        "Tell me something interesting.",
         "Nice to meet you!",
         "Thank you very much",
         "Okay sounds good",
@@ -123,6 +105,10 @@ SCOPE_PROTOTYPES = {
         "What are your capabilities?",
         "Who are you?",
         "What can you help me with?",
+        "That makes sense, thanks for explaining.",
+        "Good evening, how is everything going?",
+        "I just wanted to say hello.",
+        "Got it, I appreciate your help.",
     ],
     "OUT_OF_SCOPE": [
         "Write Python code for a game.",
@@ -130,28 +116,25 @@ SCOPE_PROTOTYPES = {
         "Help me configure a Linux server.",
         "Write a marketing strategy.",
         "How do I build a website?",
-        "Help me debug this JavaScript code.",
+        "How can I improve my public speaking skills?",
         "Explain how a car engine works.",
-        "Write a Python web scraper.",
-        "Help me with my programming assignment.",
-        "Explain computer networking.",
+        "Explain the history of ancient Rome.",
+        "What is the capital of France?",
+        "Tell me a fun fact about astronomy.",
         "What is the stock market trend today?",
         "Who won the football game?",
-        "Tell me a joke.",
-        "Tell me a story.",
+        "Tell me a joke or story.",
+        "Help me create a monthly personal budget.",
         "Who won the election?",
         "What is the weather like today?",
+        "Translate this paragraph into Spanish.",
+        "Solve this algebra equation for me.",
+        "Recommend a good movie to watch tonight.",
+        "Plan a three-day travel itinerary for Tokyo.",
     ],
 }
 
-
-# ---------------------------------------------------------------------------
-# Deterministic markers (compiled once).
-#
-# Used only around the BGE result: technical/nutrition intent overrides,
-# follow-up detection, and the UNCERTAIN fallback. Word boundaries matter:
-# "eat" must not match "treatment".
-# ---------------------------------------------------------------------------
+# Minimal Deterministic Marker
 
 def _compile_terms(terms: Iterable[str]) -> "re.Pattern[str]":
     ordered = sorted(set(terms), key=len, reverse=True)
@@ -163,115 +146,286 @@ def _compile_terms(terms: Iterable[str]) -> "re.Pattern[str]":
 
 _NUTRITION_RE = _compile_terms(NUTRITION_KEYWORDS)
 _MEDICAL_SUBJECT_RES = [re.compile(p, re.IGNORECASE) for p in MEDICAL_SUBJECT_PATTERNS]
-_SYMPTOM_RE = re.compile(
-    r"\b(?:itch\w*|pain(?:s|ful)?|ache[sd]?|aching|swell\w*|swollen|bleed\w*|"
-    r"sore|numb(?:ness)?|dizzy|nauseous|bumps?|blood (?:sugar|glucose|pressure))\b",
+
+# Explicit dietary/food-intake phrasing (excludes bare nutrient names like "vitamin B12").
+_DIETARY_INTENT_RE = re.compile(
+    r"\b(?:eat|eating|food|foods|diet|diets|dietary|meal|meals|snack|snacks|"
+    r"calorie|calories|breakfast|lunch|dinner|recipe|hydration)\b",
     re.IGNORECASE,
 )
 
-# Unambiguous tooling words only. Code requests are hard-blocked earlier by guardrails.py.
-_STRONG_TECH_RE = _compile_terms((
-    "javascript", "typescript", "docker", "kubernetes", "linux",
-    "sql", "html", "css", "github", "powershell", "scraper",
-))
+# Acute physical reactions that take precedence over dietary framing (e.g. "hives after eating shrimp").
+_ACUTE_REACTION_RE = re.compile(
+    r"\b(?:hives|rash\w*|swell\w*|swollen|itch\w*|vomit\w*|nause\w*|diarrhea|"
+    r"shortness\s+of\s+breath|difficulty\s+breathing|chest\s+pain|chest\s+tightness|"
+    r"faint\w*|anaphyla\w*)\b",
+    re.IGNORECASE,
+)
 
-# Follow-up signals.
+# Recognizable physical symptoms, physiological states, and clinical events (excludes generic category words).
+_CONCRETE_SYMPTOM_RE = re.compile(
+    r"\b(?:"
+    r"hives|rash\w*|swell\w*|swollen|itch\w*|vomit\w*|nause\w*|diarrhea|constipat\w*|"
+    r"shortness\s+of\s+breath|difficulty\s+breathing|chest\s+pain|chest\s+tightness|"
+    r"faint\w*|anaphyla\w*|pain(?:s|ful)?|ache[sd]?|aching|headache\w*|migraine\w*|hurts?|"
+    r"fever|bleed\w*|cough\w*|sore\s+throat|numb\w*|dizz\w*|fatigu\w*|insomnia|"
+    r"heartburn|reflux|blood\s+(?:pressure|sugar|glucose)|cholesterol|heart\s+rate|heartbeat|"
+    r"dehydrat\w*|infect\w*|wound\w*|sprain\w*|burn\w*|allerg\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Explicit engineering tasks (requires action + artifact rather than bare nouns like "python" or "software").
+_STRONG_TECH_RE = re.compile(
+    r"\b(?:"
+    r"(?:write|generate|debug|build|create|fix|refactor)\s+(?:a\s+|an\s+|some\s+|this\s+)?"
+    r"(?:python|javascript|typescript|java|c\+\+|sql|html|css|bash|shell|react|docker|git)?\s*"
+    r"(?:code|script|program|query|function|app|website|web\s+scraper|chatbot|dashboard|database\s+schema|html|css|sql)"
+    r"|(?:debug|refactor)\s+(?:this\s+)?(?:python|javascript|typescript|code|script)"
+    r"|(?:configure|deploy|install|set\s+up)\s+(?:docker|kubernetes|linux|git|github|powershell|server)"
+    r"|source\s+code|database\s+schema"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Thin non-clinical task boundary (creative artifacts, wordplay, admin documents).
+_NON_CLINICAL_TASK_RE = re.compile(
+    r"\b(?:"
+    r"joke|pun|riddle|crossword|word\s+game"
+    r"|(?:write|tell|create)\s+(?:a\s+|me\s+a\s+)?(?:poem|limerick|story|novel|fictional)"
+    r"|(?:write|build|create|review|update)\s+(?:a|my)\s+resume"
+    r"|cover\s+letter|design\s+a\s+logo"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Referent and continuation cues used by detect_followup() and _is_unresolved_reference().
 _ANAPHOR_RE = re.compile(r"\b(?:it|its|this|that|they|them|these|those)\b", re.IGNORECASE)
-_FOLLOWUP_PHRASE_RE = re.compile(
-    r"\bwhat (?:should|can|could|do) i do\b"
-    r"|\b(?:what|how) about\b"
-    r"|\b(?:is|are|does|do|will|can|could|should|did|was|were) "
-    r"(?:it|that|this|they|them|these|those)\b"
-    r"|\bcan i (?:take|use|eat|drink|have|try)\b",
+_FOLLOWUP_CUE_RE = re.compile(
+    r"\b(?:"
+    r"what about|how about|what else|anything else|and what if|what if|"
+    r"is that normal|is this normal|does that mean|does this mean|"
+    r"how long does (?:it|that|this)|how long will (?:it|that|this)|"
+    r"what should i (?:do|expect|avoid)"
+    r")\b",
+    re.IGNORECASE,
+)
+_QUESTION_START_RE = re.compile(
+    r"^(?:what|how|why|when|where|who|which|is|are|can|could|should|do|does|did|will|would)\b",
     re.IGNORECASE,
 )
 
+# Generic clinical category words that do not identify a concrete subject on their own.
+_GENERIC_CLINICAL_TERMS = frozenset({
+    "medication", "medications", "medicine", "medicines", "drug", "drugs", "pill", "pills",
+    "symptom", "symptoms", "sign", "signs",
+    "condition", "conditions", "disease", "diseases", "illness", "illnesses",
+    "disorder", "disorders", "problem", "problems", "issue", "issues",
+    "treatment", "treatments", "therapy", "therapies", "remedy", "remedies", "cure",
+    "option", "options", "alternative", "alternatives",
+    "contraindication", "contraindications", "dosage", "dosing", "dose",
+    "side", "effect", "effects", "complication", "complications", "risk", "risks",
+    "prognosis", "diagnosis", "test", "tests", "recovery", "outcome", "outcomes",
+})
+
+# Core Predicates (Separated Responsibilities)
 
 def is_explicit_technical_query(query: str) -> bool:
-    """Detect clear technical intent without relying on stale context."""
-    q = query.lower().strip()
-    return bool(_STRONG_TECH_RE.search(q))
+    """Detect explicit software/engineering task requests."""
+    return bool(_STRONG_TECH_RE.search(query.strip()))
 
 
-def _mentions_condition(q: str) -> bool:
-    """True when the query names a condition, symptom, allergy, or clinical intent."""
-    if set(TOKEN_REGEX.findall(q)) & ALLERGY_KEYWORDS:
-        return True
-    return (
-        any(rx.search(q) for rx in _MEDICAL_SUBJECT_RES)
-        or bool(_SYMPTOM_RE.search(q))
-        or any(rx.search(q) for rx in _CLINICAL_INTENT_RES)
-    )
+def _is_dietary_advice_query(q: str) -> bool:
+    """
+    True for explicit food/diet questions unless the query reports an acute
+    physical reaction (e.g., 'hives after eating shrimp').
+    Allergy mentions without an acute reaction (e.g., 'peanut allergy') remain NUTRITION.
+    """
+    if not _DIETARY_INTENT_RE.search(q):
+        return False
+    if _ACUTE_REACTION_RE.search(q):
+        return False
+    return True
 
 
 def _is_elliptical(q: str) -> bool:
-    """Short query made only of scaffold/non-topic words, e.g. 'what should I do'."""
+    """
+    True when a short query contains only scaffold/non-topic words and generic
+    clinical category words (e.g., 'what should I do', 'what about the treatment?', 'treatments?').
+    """
     tokens = _tokens(q)
     if not tokens or len(tokens) > FOLLOWUP_MAX_WORDS:
         return False
-    return not [t for t in _scaffold_tokens(q) if t not in NON_TOPIC_WORDS]
+    concrete_tokens = [
+        t for t in _scaffold_tokens(q)
+        if t not in NON_TOPIC_WORDS and t not in _GENERIC_CLINICAL_TERMS
+    ]
+    return len(concrete_tokens) == 0
 
 
 def _subject_is_live(
     clinical_subject: Optional[str],
     previous_state: Optional[str],
-    followup_pending: bool,
+    followup_pending: bool = False,
 ) -> bool:
     """
-    A clinical_subject only counts as context while the conversation is still
-    clinical. Unknown previous_state is treated as live (backward compatible).
+    Single source of truth for whether a previous subject is active under
+    dialogue-state rules. Never treats previous_state=None as live.
     """
-    if not clinical_subject:
+    if not clinical_subject or not str(clinical_subject).strip():
         return False
-    if followup_pending or previous_state is None:
+    if followup_pending:
         return True
+    if previous_state is None:
+        return False
     return str(previous_state).lower().strip() in LIVE_SUBJECT_STATES
 
 
 def _resolve_followup_target(
     clinical_subject: Optional[str],
     previous_state: Optional[str],
-    followup_pending: bool,
+    followup_pending: bool = False,
     last_scope: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the target domain ('MEDICAL' or 'NUTRITION') if a follow-up context is live."""
-    if _subject_is_live(clinical_subject, previous_state, followup_pending):
-        return "MEDICAL"
+    """Return 'MEDICAL' or 'NUTRITION' only when _subject_is_live() is True."""
+    if not _subject_is_live(clinical_subject, previous_state, followup_pending):
+        return None
     normalized_last = (last_scope or "").upper().strip()
-    if normalized_last in CLINICAL_SCOPES:
-        return normalized_last
-    return None
+    return "NUTRITION" if normalized_last == "NUTRITION" else "MEDICAL"
 
 
-def detect_followup(query: str, bge_result: Dict[str, Any], has_active_context: bool) -> bool:
+def _has_identifiable_subject(q: str) -> bool:
     """
-    Conservative follow-up rule:
+    True when a standalone query identifies a recognizable medical subject
+    (via MEDICAL_SUBJECT_PATTERNS) or a concrete physical symptom/reaction,
+    rather than relying on generic words like 'medication' or 'treatment'.
+    """
+    if _CONCRETE_SYMPTOM_RE.search(q):
+        return True
 
-        is_followup = active context AND follow-up signal AND NOT confidently non-clinical
+    for rx in _MEDICAL_SUBJECT_RES:
+        match = rx.search(q)
+        if match and match.group(0).lower().strip() not in _GENERIC_CLINICAL_TERMS:
+            return True
 
-    Signal strength:
-      * explicit phrase ("what should I do", "is it", "what about") survives a
-        confident CASUAL prediction, but not a confident OUT_OF_SCOPE one;
-      * bare anaphor ("it", "that") or an elliptical short query needs BGE to
-        be neither confidently CASUAL nor OUT_OF_SCOPE.
-    Length alone is never sufficient.
+    return False
+
+
+def _has_concrete_nutrition_topic(q: str) -> bool:
+    """
+    True when a nutrition query names a concrete food/nutrient/meal topic
+    (excluding generic dietary verbs/nouns like 'eat', 'food', 'diet', 'meal').
+    """
+    generic_food_words = {
+        "eat", "eating", "food", "foods", "diet", "diets", "dietary",
+        "meal", "meals", "snack", "snacks", "day", "night", "today",
+    }
+    for match in _NUTRITION_RE.finditer(q):
+        if match.group(0).lower().strip() not in generic_food_words:
+            return True
+    return False
+
+
+def _is_unresolved_reference(
+    q: str,
+    has_identifiable_subject: bool,
+    bge_confident: bool,
+    bge_scope: Optional[str],
+) -> bool:
+    """
+    True when a standalone query lacks a concrete topic AND requires an
+    unidentified referent to make sense (e.g., 'What about this?', 'How long
+    does it take?', 'Can I eat that every day?', 'What should I do?').
+    Social pleasantries ('I like this', 'Thanks, that helps') return False.
+    """
+    if has_identifiable_subject or _has_concrete_nutrition_topic(q):
+        return False
+
+    is_question = q.endswith("?") or bool(_QUESTION_START_RE.search(q))
+    if is_question and _ANAPHOR_RE.search(q):
+        return True
+
+    if _is_elliptical(q) and not (bge_confident and bge_scope == "CASUAL"):
+        return True
+
+    return False
+
+
+def detect_followup(
+    query: str,
+    *,
+    has_active_context: bool,
+    bge_scope: str,
+    confident: bool,
+    has_new_subject: bool = False,
+) -> bool:
+    """
+    Detect whether the query continues a live conversation subject.
+
+    Anaphoric questions can resolve through active context.
+    Clearly independent new subjects do not inherit old context.
     """
     if not has_active_context:
         return False
 
     q = query.lower().strip()
-    confident = bge_result.get("decision") == "CONFIDENT"
-    bge_scope = bge_result.get("best_scope")
-
-    if confident and bge_scope == "OUT_OF_SCOPE":
+    if not q:
         return False
-    if _FOLLOWUP_PHRASE_RE.search(q):
+
+    is_question = (
+        q.endswith("?")
+        or bool(_QUESTION_START_RE.search(q))
+    )
+    has_anaphor = bool(_ANAPHOR_RE.search(q))
+
+    # 1. Explicit reference to the active subject.
+    #    Example: "What do you recommend for it?"
+    if is_question and has_anaphor:
         return True
+
+    # 2. A clearly independent subject should not inherit context.
+    #    Example: "Should I take ibuprofen?"
+    if has_new_subject:
+        return False
+
+    # 3. Confident casual statements should not inherit context.
+    #    Example: "Thanks, that makes sense!"
     if confident and bge_scope == "CASUAL":
         return False
-    return bool(_ANAPHOR_RE.search(q)) or _is_elliptical(q)
+
+    # 4. Contextual cues or elliptical follow-up fragments.
+    return bool(
+        _FOLLOWUP_CUE_RE.search(q)
+        or _is_elliptical(q)
+    )
 
 
+def _needs_clarification(
+    scope: str,
+    has_resolved_context: bool,
+    has_identifiable_subject: bool,
+    is_unresolved_reference: bool,
+) -> bool:
+    """
+    Structural retrieval boundary check:
+      1. OUT_OF_SCOPE never triggers clinical clarification.
+      2. Resolved follow-up context supplies the subject -> no clarification.
+      3. Unresolved referent/elliptical questions without a topic -> clarify.
+      4. Standalone MEDICAL queries require an identifiable subject -> clarify if missing.
+      5. General NUTRITION requests and social CASUAL statements proceed.
+    """
+    if scope == "OUT_OF_SCOPE":
+        return False
+    if has_resolved_context:
+        return False
+    if is_unresolved_reference:
+        return True
+    if scope == "MEDICAL" and not has_identifiable_subject:
+        return True
+    return False
+
+
+# BGE Prototype Classifier
 class BGEScopeClassifier:
     """
     BGE-based semantic scope classifier.
@@ -291,36 +445,16 @@ class BGEScopeClassifier:
 
         for scope, examples in SCOPE_PROTOTYPES.items():
             raw_vectors = self.hf_embeddings.embed_documents(examples)
-
             self.prototype_embeddings[scope] = normalize_vectors(
                 np.asarray(raw_vectors)
             )
-
-            logger.info(
-                "scope=%-12s prototypes=%d",
-                scope,
-                len(examples),
-            )
+            logger.info("scope=%-12s prototypes=%d", scope, len(examples))
 
         logger.info("BGE scope classifier ready.")
 
     def classify_scope(self, query: str) -> Dict[str, Any]:
-        """
-        Classify a query using maximum cosine similarity against each
-        scope's prototype examples.
-
-        Returns:
-            best_scope (None for an empty query)
-            best_score
-            second_scope
-            second_score
-            margin
-            decision  (CONFIDENT | UNCERTAIN)
-            latency_ms
-        """
-
+        """Classify a query using maximum cosine similarity against scope prototypes."""
         start_time = time.perf_counter()
-
         query = query.strip()
 
         if not query:
@@ -337,26 +471,16 @@ class BGEScopeClassifier:
             }
 
         raw_query_vector = self.hf_embeddings.embed_query(query)
+        query_vector = normalize_vectors(np.asarray([raw_query_vector]))[0]
 
-        query_vector = normalize_vectors(
-            np.asarray([raw_query_vector])
-        )[0]
+        scores: Dict[str, float] = {
+            scope: float(np.max(prototype_matrix @ query_vector))
+            for scope, prototype_matrix in self.prototype_embeddings.items()
+        }
 
-        scores: Dict[str, float] = {}
-
-        for scope, prototype_matrix in self.prototype_embeddings.items():
-            similarities = prototype_matrix @ query_vector
-            scores[scope] = float(np.max(similarities))
-
-        ranked = sorted(
-            scores.items(),
-            key=lambda item: item[1],
-            reverse=True,
-        )
-
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         best_scope, best_score = ranked[0]
         second_scope, second_score = ranked[1]
-
         margin = best_score - second_score
 
         is_confident = (
@@ -373,92 +497,31 @@ class BGEScopeClassifier:
             "second_scope": second_scope,
             "second_score": round(second_score, 4),
             "margin": round(margin, 4),
-            "scores": {
-                scope: round(score, 4)
-                for scope, score in scores.items()
-            },
+            "scores": {scope: round(score, 4) for scope, score in scores.items()},
             "decision": "CONFIDENT" if is_confident else "UNCERTAIN",
             "latency_ms": round(elapsed_ms, 2),
         }
 
-
-def _resolve_uncertain(
-    q: str,
-    bge_result: Dict[str, Any],
-    subject_live: bool,
-    mentions_condition: bool,
-) -> Tuple[str, str]:
-    """
-    Deterministic fallback for an UNCERTAIN BGE result. Returns (scope, source).
-
-    Errors are asymmetric: routing a casual message to MEDICAL costs one
-    retrieval, routing a medical message to CASUAL can drop clinical handling.
-
-    Priority:
-      1. Query names a condition/symptom      -> MEDICAL
-      2. Live clinical subject                -> MEDICAL
-      3. Explicit nutrition keyword           -> NUTRITION
-      4. BGE best guess is clinical and >= UNCERTAIN_FLOOR -> that scope
-      5. Otherwise                            -> CASUAL
-    """
-    if mentions_condition:
-        return "MEDICAL", "MEDICAL_SIGNAL_FALLBACK"
-    if subject_live:
-        return "MEDICAL", "DIALOG_CONTEXT"
-    if _NUTRITION_RE.search(q):
-        return "NUTRITION", "DETERMINISTIC_FALLBACK"
-
-    best_scope = bge_result.get("best_scope")
-    if best_scope in CLINICAL_SCOPES and bge_result.get("best_score", 0.0) >= UNCERTAIN_FLOOR:
-        return best_scope, "BGE_LOW_CONFIDENCE"
-
-    return "CASUAL", "DETERMINISTIC_FALLBACK"
-
-
-def resolve_scope_with_context(
-    query: str,
-    clinical_subject: Optional[str],
-    bge_result: Optional[Dict[str, Any]] = None,
-) -> str:
-    """Backward-compatible wrapper: resolve an UNCERTAIN classification to a scope."""
-    q = query.lower().strip()
-    scope, _ = _resolve_uncertain(
-        q,
-        bge_result or {},
-        bool(clinical_subject),
-        _mentions_condition(q),
-    )
-    return scope
-
-
+# Single Public Routing Gate
 def classify_scope_with_gate(
     classifier: BGEScopeClassifier,
     query: str,
-    clinical_subject: Optional[str],
+    clinical_subject: Optional[str] = None,
     previous_state: Optional[str] = None,
     followup_pending: bool = False,
     last_scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Classify scope with explicit-intent and dialogue-context handling.
+    Single public scope router.
 
-    Result keys (superset of the previous contract):
-        scope, scope_source, decision      final routing (unchanged meaning)
-        bge_scope, bge_decision            raw BGE prediction, never overwritten
-        is_followup                        active context + follow-up signal
-        mentions_condition                 query names a condition/symptom/allergy
-        mentions_active_subject            query repeats the active subject
-        ... plus every key from classifier.classify_scope()
-
-    Priority hierarchy:
-        1. Explicit technical intent                  -> OUT_OF_SCOPE
-        2. Nutrition keyword, no clinical context     -> NUTRITION
-           Nutrition keyword WITH a condition         -> confident BGE, otherwise MEDICAL
-           Nutrition keyword WITH active context      -> NUTRITION if followup_target == NUTRITION,
-                                                         confident clinical BGE, otherwise MEDICAL
-        3. Follow-up of an active domain              -> followup_target (MEDICAL or NUTRITION)
-        4. Confident BGE                              -> BGE best scope
-        5. Uncertain                                  -> _resolve_uncertain
+    Priority order:
+        1. Explicit technical task               -> OUT_OF_SCOPE
+        2. Explicit non-clinical task            -> OUT_OF_SCOPE
+        3. Explicit dietary advice (non-acute)   -> NUTRITION (unless continuing NUTRITION follow-up)
+        4. Live active context + follow-up       -> followup_target (MEDICAL or NUTRITION)
+        5. Confident BGE prediction              -> bge_scope (decision='HIGH_CONFIDENCE')
+        6. Otherwise                             -> bge_scope (decision='UNCERTAIN')
+        7. Structural clarification guard        -> sets requires_clarification from has_resolved_context
     """
     bge_result = classifier.classify_scope(query)
     q = query.lower().strip()
@@ -471,12 +534,53 @@ def classify_scope_with_gate(
     followup_target = _resolve_followup_target(
         clinical_subject, previous_state, followup_pending, last_scope
     )
-    mentions_condition = _mentions_condition(q)
-    mentions_nutrition = bool(_NUTRITION_RE.search(q))
     mentions_active_subject = mentions_subject(q, clinical_subject)
-    is_followup = detect_followup(q, bge_result, bool(followup_target))
+    standalone_subject = _has_identifiable_subject(q)
+    has_identifiable_subject = standalone_subject or (
+        subject_live and mentions_active_subject
+    )
+    has_new_subject = standalone_subject and not mentions_active_subject
 
-    def _result(scope: str, source: str, decision: str) -> Dict[str, Any]:
+    is_followup = detect_followup(
+    q,
+    has_active_context=bool(followup_target),
+    bge_scope=bge_scope,
+    confident=bge_confident,
+    has_new_subject=has_new_subject
+    )
+    
+    unresolved_ref = _is_unresolved_reference(
+        q=q,
+        has_identifiable_subject=has_identifiable_subject,
+        bge_confident=bge_confident,
+        bge_scope=bge_scope,
+    )
+
+    def _finalize(
+        scope: str,
+        source: str,
+        decision: str,
+        resolved_followup: bool = False,
+    ) -> Dict[str, Any]:
+        has_resolved_context = resolved_followup and followup_target is not None
+        clarify = _needs_clarification(
+            scope=scope,
+            has_resolved_context=has_resolved_context,
+            has_identifiable_subject=has_identifiable_subject,
+            is_unresolved_reference=unresolved_ref,
+        )
+
+        overrode = scope != bge_scope
+        if overrode:
+            logger.debug(
+                "Gate override: query=%r bge=%s(%s) -> final=%s(%s)",
+                query,
+                bge_scope,
+                bge_decision,
+                scope,
+                source,
+            )
+
         return {
             **bge_result,
             "scope": scope,
@@ -484,43 +588,40 @@ def classify_scope_with_gate(
             "decision": decision,
             "bge_scope": bge_scope,
             "bge_decision": bge_decision,
-            "is_followup": is_followup,
-            "mentions_condition": mentions_condition,
+            "gate_overrode_bge": overrode,
+            "requires_clarification": clarify,
+            "subject_is_live": subject_live,
+            "is_followup": resolved_followup,
+            "has_resolved_context": has_resolved_context,
+            "has_identifiable_subject": has_identifiable_subject,
+            "mentions_condition": has_identifiable_subject,
             "mentions_active_subject": mentions_active_subject,
         }
 
-    # 1. Explicit technical intent overrides stale clinical context.
+    # 1. Explicit technical task overrides stale clinical context.
     if is_explicit_technical_query(q):
-        return _result("OUT_OF_SCOPE", "TECHNICAL_INTENT_OVERRIDE", "HIGH_CONFIDENCE")
+        return _finalize("OUT_OF_SCOPE", "TECHNICAL_INTENT_OVERRIDE", "HIGH_CONFIDENCE")
 
-    # 2. Nutrition keywords.
-    if mentions_nutrition:
-        if not (mentions_condition or is_followup or mentions_active_subject):
-            return _result("NUTRITION", "NUTRITION_INTENT_OVERRIDE", "HIGH_CONFIDENCE")
+    # 2. Explicit non-clinical creative/admin task.
+    if _NON_CLINICAL_TASK_RE.search(q):
+        return _finalize("OUT_OF_SCOPE", "NON_CLINICAL_TASK_OVERRIDE", "HIGH_CONFIDENCE")
 
-        # Mixed food + condition ("hives after eating shrimp", "what can I eat
-        # with diabetes"): trust confident BGE across all scopes; fall back to MEDICAL.
-        if mentions_condition:
-            if bge_confident:
-                return _result(bge_scope, "BGE_MIXED_FOOD_CONDITION", "HIGH_CONFIDENCE")
-            return _result("MEDICAL", "MIXED_FOOD_CONDITION_FALLBACK", "FALLBACK_ROUTED")
+    # 3. Explicit dietary advice (domain switch unless already in a NUTRITION follow-up).
+    if _is_dietary_advice_query(q) and not (is_followup and followup_target == "NUTRITION"):
+        return _finalize("NUTRITION", "DIETARY_INTENT_OVERRIDE", "HIGH_CONFIDENCE")
 
-        # Contextual food follow-up: keep NUTRITION if continuing a nutrition turn;
-        # otherwise preserve clinical context unless BGE is confidently clinical.
-        if followup_target == "NUTRITION":
-            return _result("NUTRITION", "ANAPHORA_CONTEXT_OVERRIDE", "CONTEXT_RESOLVED")
-        if bge_confident and bge_scope in CLINICAL_SCOPES:
-            return _result(bge_scope, "BGE_MIXED_FOOD_CONDITION", "HIGH_CONFIDENCE")
-        return _result("MEDICAL", "MIXED_FOOD_CONDITION_FALLBACK", "FALLBACK_ROUTED")
-
-    # 3. Follow-ups resolve to the active domain (MEDICAL or NUTRITION).
+    # 4. Active conversation follow-up.
     if is_followup and followup_target:
-        return _result(followup_target, "ANAPHORA_CONTEXT_OVERRIDE", "CONTEXT_RESOLVED")
+        return _finalize(
+            followup_target,
+            "ANAPHORA_CONTEXT_OVERRIDE",
+            "CONTEXT_RESOLVED",
+            resolved_followup=True,
+        )
 
-    # 4. Confident BGE.
+    # 5. Confident BGE prediction.
     if bge_confident:
-        return _result(bge_scope, "BGE", "HIGH_CONFIDENCE")
+        return _finalize(bge_scope, "BGE", "HIGH_CONFIDENCE")
 
-    # 5. Conservative fallback for uncertain queries (uses subject_live, not last_scope).
-    scope, source = _resolve_uncertain(q, bge_result, subject_live, mentions_condition)
-    return _result(scope, source, "FALLBACK_ROUTED")
+    # 6. Uncertain BGE result remains UNCERTAIN rather than being forced into a fallback class.
+    return _finalize(bge_scope, "BGE_UNCERTAIN", "UNCERTAIN")

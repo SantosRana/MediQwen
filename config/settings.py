@@ -173,7 +173,9 @@ NEGATION_EXPRESSIONS = {
 CASUAL_ACK_RE = re.compile(
     r"^(?:thanks?(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|"
     r"thank\s+you(?:\s+(?:so\s+much|very\s+much))?|"
-    r"got\s+it|okay|ok|alright|cool|understood|i\s+see|makes\s+sense)[!.,\s]*$",
+    r"got\s+it|okay|ok|alright|cool|understood|i\s+see|"
+    r"(?:that\s+)?makes\s+sense|sounds\s+good|nice\s+to\s+meet(?:\s+you)?|"
+    r"how(?:'s|\s+is)\s+it\s+going)[!.,\s]*$",
     re.IGNORECASE,
 )
 
@@ -196,6 +198,26 @@ NON_TOPIC_WORDS = frozenset({
     "advice", "help",
     "step", "steps",
 })
+
+NON_ENTITY_PREDICATE_WORDS = frozenset({
+    "much", "many", "more", "else", "other", "another",
+    "work", "works", "working", "help", "helps", "helping",
+    "safe", "safety", "good", "bad", "better", "worse",
+    "normal", "serious", "dangerous", "effective", "harmful",
+    "take", "taking", "eat", "eating", "drink", "drinking",
+    "use", "used", "using", "apply",
+})
+
+PRONOUN_RE = re.compile(
+    r"\b(?:it|its|this|that|they|them|these|those)\b",
+    re.IGNORECASE,
+)
+
+DOMAIN_USAGE_CUE_RE = re.compile(
+    r"\b(?:work(?:s|ing)?|help(?:s|ing)?|safe(?:ty)?|take|taking|eat|eating|"
+    r"drink|drinking|apply|using|good for|bad for|harmful|effective)\b",
+    re.IGNORECASE,
+)
 
 # Continuation Patterns (Used in run_dialogue_manager for sameness anchoring)
 CONTINUATION_PATTERNS = [
@@ -349,6 +371,14 @@ SUBJECT_EXTRACTION_INTENTS = (
     "recommendations",
     "clinical recommendations",
     "management guidelines",
+    "function",
+    "functions",
+    "role",
+    "roles",
+    "importance",
+    "benefits",
+    "uses",
+    "deficiency",
 )
 
 # Compile dynamic regex patterns using ONLY subject-bearing intents

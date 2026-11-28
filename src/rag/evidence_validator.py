@@ -22,77 +22,27 @@ import re
 from typing import Any, List, Sequence, Tuple
 
 from rag.vector_store import _content_tokens
-from tools.intent_resolver import _extract_standalone_topic
+from tools.intent_resolver import (
+    INTENT_HEADER_REGEX,
+    QueryIntent,
+    extract_standalone_topic,
+)
 
 logger = logging.getLogger("mediqwen_evidence")
 
 SUFFICIENT, PARTIAL, INSUFFICIENT = "SUFFICIENT", "PARTIAL", "INSUFFICIENT"
 
-_INTENT_HEADERS = {
-    "overview": (
-        "overview", "key facts", "what is",
-        "definition", "introduction", "about", "summary", 
-    ),
-    "treatment": (
-        "treatment", "management", "home care",
-        "home remed", "therap", "relief",
-        "what to do", "pharmacist", "managing", "cure"
-    ),
-    "causes": (
-        "cause", "trigger", "etiolog",
-        "transmission", "risk factor", "why", "who gets", "how it happens"
-    ),
-    "symptoms": (
-        "symptom", "sign", "clinical presentation",
-        "presentation", "what to look for",
-    ),
-    "diagnosis": (
-        "diagnos", "testing", "tests",
-        "evaluation", "assessment",
-    ),
-    "prevention": (
-        "prevent", "risk reduction", "self care",
-        "self-care", "lifestyle", "vaccin",
-    ),
-    "complications": (
-        "complication", "sequela",
-        "long-term effect", "long term effect",
-    ),
-    "prognosis": (
-        "outlook", "duration", "prognos", "recovery",
-    ),
-    "side_effects": (
-        "side effect", "adverse",
-    ),
-    "risks": (
-        "risk factor", "risks",
-    ),
-    "guidelines": (
-        "guideline", "recommendation",
-    ),
-    "urgency": (
-        "when to", "seek", "see a doctor",
-        "warning", "red flag", "emergency",
-        "urgent", "first aid",
-    ),
-    "recommended_intake": (
-        "recommended intake",
-        "recommended dietary allowance",
-        "recommended daily",
-        "adequate intake",
-        "how much",
-        "daily requirement",
-        "dosage",
-        "intake",
-        "recommended dose",
-        "how much per day",
-    ),
-}
+_OVERVIEW_RX = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(w) for w in (
+            "overview", "key facts", "what is",
+            "definition", "introduction", "about", "summary",
+        )
+    ) + ")",
+    re.IGNORECASE,
+)
 
-_HEADER_RX = {
-    name: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + ")", re.IGNORECASE)
-    for name, words in _INTENT_HEADERS.items()
-}
+_HEADER_RX = {**INTENT_HEADER_REGEX, "overview": _OVERVIEW_RX}
 
 _NORM_SPACE_RE = re.compile(r"[^a-z0-9]+")
 
@@ -110,26 +60,26 @@ def _phrase_in_body(topic: str, body: str) -> bool:
 
 def validate_evidence(
     docs: Sequence[Any],
-    intent: Any,
+    intent: QueryIntent,
     keep: int = 3,
 ) -> Tuple[List[Any], str, str]:
     """
     Filter and order retrieved Documents. Returns (kept_docs, status, reason).
 
-    `intent` is a tools.intent_resolver.QueryIntent. Subject rank per chunk:
+    Subject rank per chunk:
         2  condition/title names every meaningful token of the asked topic
         1  no topic to check, or complete topic phrase appears in chunk body
-        but is not fully verified by condition/title metadata
+           but is not fully verified by condition/title metadata
         0  topic not found anywhere in the chunk -> dropped
     Only rank-2 chunks count as verified subject evidence for SUFFICIENT.
     """
     if not docs or keep <= 0:
         return [], INSUFFICIENT, "no_candidates"
 
-    raw_wanted = list(getattr(intent, "intents", None) or [])
+    raw_wanted = list(intent.intents or [])
     explicit_intent = bool(raw_wanted)
     wanted = raw_wanted if explicit_intent else ["overview"]
-    topic = getattr(intent, "subject", None) or _extract_standalone_topic(intent) or ""
+    topic = intent.subject or extract_standalone_topic(intent) or ""
     want = _content_tokens(topic)
 
     items = []  # (doc, subject_rank, intents matched by section_header)
