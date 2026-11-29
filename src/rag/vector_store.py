@@ -5,6 +5,7 @@ Handles embedding, storage, and true hybrid retrieval (BGE + BM25 + RRF + MMR) o
 import logging
 import os
 import re
+import threading
 from typing import List, Dict, Optional, Any, Tuple, Set
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -106,6 +107,11 @@ class MedicalVectorStore:
         self.embeddings = embeddings if embeddings is not None else get_shared_embeddings(self.embedding_model)
 
         self.vectorstore = None
+        # _bm25_lock: guards the published index (readers hold it only to grab references).
+        # _rebuild_lock: serializes writers so an older rebuild can never overwrite a newer one.
+        # Lock order is always _rebuild_lock -> _bm25_lock; readers never take _rebuild_lock.
+        self._bm25_lock = threading.RLock()
+        self._rebuild_lock = threading.RLock()
         self._reset_bm25()
 
         self._init_collection()
@@ -148,37 +154,54 @@ class MedicalVectorStore:
         ]
         return " ".join(str(value) for value in fields if value)
 
+    def _set_bm25(self, bm25, ids, tokens, subjects) -> None:
+        """Publish a complete BM25 index in one step; readers snapshot under the same lock."""
+        with self._bm25_lock:
+            self.bm25: Optional[BM25Okapi] = bm25
+            self.bm25_ids: List[str] = ids
+            self.bm25_tokens: List[Set[str]] = tokens      # stemmed token set per chunk (overlap checks)
+            self.bm25_subjects: List[Set[str]] = subjects  # non-generic tokens of condition/title per chunk
+
     def _reset_bm25(self) -> None:
-        self.bm25: Optional[BM25Okapi] = None
-        self.bm25_ids: List[str] = []
-        self.bm25_tokens: List[Set[str]] = []    # stemmed token set per chunk (overlap checks)
-        self.bm25_subjects: List[Set[str]] = []  # non-generic tokens of condition/title per chunk
+        self._set_bm25(None, [], [], [])
 
     def _rebuild_bm25_index(self) -> None:
-        """Rebuilds the in-memory BM25 index from the persistent Chroma collection."""
-        self._reset_bm25()
+        """Serialized rebuild: each rebuild reads Chroma and publishes while holding the rebuild lock,
+        so the last rebuild to finish always reflects every write that completed before it started."""
+        with self._rebuild_lock:
+            self._build_and_publish_bm25()
+
+    def _build_and_publish_bm25(self) -> None:
+        """
+        Rebuilds the in-memory BM25 index from the persistent Chroma collection.
+        The new index is built in local variables and swapped in atomically, so concurrent
+        searches never observe a half-built index.
+        """
         try:
             records = self.vectorstore._collection.get(include=["documents", "metadatas"])
         except Exception as e:
             logger.warning("Could not rebuild BM25 index (collection may be empty): %s", e)
+            self._reset_bm25()
             return
 
-        corpus = []
+        corpus: List[List[str]] = []
+        ids: List[str] = []
+        token_sets: List[Set[str]] = []
+        subjects: List[Set[str]] = []
         for cid, content, meta in zip(
             records.get("ids") or [], records.get("documents") or [], records.get("metadatas") or []
         ):
             meta = meta or {}
             tokens = self._tokenize(self._build_lexical_text(content or "", meta))
             corpus.append(tokens)
-            self.bm25_ids.append(cid)
-            self.bm25_tokens.append({_stem(t) for t in tokens})
-            self.bm25_subjects.append(
+            ids.append(cid)
+            token_sets.append({_stem(t) for t in tokens})
+            subjects.append(
                 _content_tokens(" ".join(str(meta.get(f, "")) for f in _SUBJECT_FIELDS))
             )
 
-        if any(corpus):
-            self.bm25 = BM25Okapi(corpus)
-        logger.info("BM25 index rebuilt with %d documents.", len(self.bm25_ids))
+        self._set_bm25(BM25Okapi(corpus) if any(corpus) else None, ids, token_sets, subjects)
+        logger.info("BM25 index rebuilt with %d documents.", len(ids))
 
     def _bm25_search(
         self,
@@ -194,23 +217,29 @@ class MedicalVectorStore:
         a word appears in the chunk's condition/title, which is what lets a lexical hit
         enter the pool without vector support.
         """
+        # Snapshot once. Rebuilds replace whole structures (never mutate them), so a snapshot
+        # is always internally consistent even if a rebuild finishes mid-search.
+        with self._bm25_lock:
+            bm25, ids = self.bm25, self.bm25_ids
+            token_sets, subjects = self.bm25_tokens, self.bm25_subjects
+
         tokens = self._tokenize(query)
-        if self.bm25 is None or not tokens or top_n <= 0:
+        if bm25 is None or not tokens or top_n <= 0:
             return []
 
         content = _content_tokens(query)
         needed = content or {_stem(t) for t in tokens}
-        scores = self.bm25.get_scores(tokens)
+        scores = bm25.get_scores(tokens)
 
         results = []
         for i in np.argsort(-scores, kind="stable"):
             i = int(i)
-            cid = self.bm25_ids[i]
-            if not needed & self.bm25_tokens[i]:
+            cid = ids[i]
+            if not needed & token_sets[i]:
                 continue
             if allowed_ids is not None and cid not in allowed_ids:
                 continue
-            results.append((cid, float(scores[i]), bool(content & self.bm25_subjects[i])))
+            results.append((cid, float(scores[i]), bool(content & subjects[i])))
             if len(results) >= top_n:
                 break
         return results
@@ -518,9 +547,10 @@ class MedicalVectorStore:
     def clear_all(self) -> bool:
         """Clear all documents from the collection and reset the BM25 index."""
         try:
-            self.client.delete_collection(self.collection_name)
-            self._init_collection()
-            self._reset_bm25()
+            with self._rebuild_lock:  # an in-flight rebuild must not republish pre-clear data
+                self.client.delete_collection(self.collection_name)
+                self._init_collection()
+                self._reset_bm25()
             logger.info("🗑️ Cleared all documents and reset BM25 index.")
             return True
         except Exception as e:

@@ -1,14 +1,15 @@
 # src/tools/web_scraper.py
 
-import logging
 import hashlib
-from typing import List, Dict, Any, Tuple
+import logging
+from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
+
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 import requests
 
-from config.settings import TRUSTED_WEB_SOURCES
+from tools.text_utils import is_allowed_domain, match_trusted_source
 
 logger = logging.getLogger("medigemma_scraper")
 
@@ -21,12 +22,12 @@ class MedicalWebScraper:
 
     # Static-HTML institutional domains compatible with requests + BeautifulSoup
     NUTRITION_DOMAINS = [
-    "medlineplus.gov",
-    "nhs.uk",
-    "ods.od.nih.gov",
-    "nutrition.gov", 
+        "medlineplus.gov",
+        "nhs.uk",
+        "ods.od.nih.gov",
+        "nutrition.gov",
     ]
-    
+
     CLINICAL_DOMAINS = [
         "nhs.uk",
         "who.int",
@@ -57,26 +58,11 @@ class MedicalWebScraper:
             "Accept-Language": "en-US,en;q=0.5",
         }
 
-    def _is_allowed_domain(self, url: str, allowed_domains: List[str]) -> bool:
-        """Validate the hostname against exact trusted domains and subdomains."""
-        try:
-            hostname = (urlparse(url).hostname or "").lower().rstrip(".")
-
-            if not hostname:
-                return False
-
-            return any(
-                hostname == domain or hostname.endswith(f".{domain}")
-                for domain in allowed_domains
-            )
-        except Exception:
-            return False
-
     def fetch_whitelisted_urls(
         self,
         query: str,
         max_results: int = 2,
-        domain_type: str = "clinical"
+        domain_type: str = "clinical",
     ) -> List[str]:
         """
         Search trusted institutional domains independently.
@@ -128,7 +114,7 @@ class MedicalWebScraper:
                             if not href.startswith(("https://", "http://")):
                                 continue
 
-                            if not self._is_allowed_domain(href, allowed_domains):
+                            if not is_allowed_domain(href, allowed_domains):
                                 continue
 
                             clean_path = urlparse(href).path.lower()
@@ -158,7 +144,6 @@ class MedicalWebScraper:
                 # -------------------------------------------------
                 # PASS 2: Broad search fallback
                 # -------------------------------------------------
-                # Search without site restrictions, but never accept a URL outside the trusted domain list.
                 if not urls:
                     logger.info(
                         "Individual domain searches returned no results. Trying broad trusted-filtered search."
@@ -168,7 +153,7 @@ class MedicalWebScraper:
                         results = list(
                             ddgs.text(
                                 query,
-                                max_results=10
+                                max_results=10,
                             )
                         )
 
@@ -178,7 +163,7 @@ class MedicalWebScraper:
                             if not href.startswith(("https://", "http://")):
                                 continue
 
-                            if not self._is_allowed_domain(href, allowed_domains):
+                            if not is_allowed_domain(href, allowed_domains):
                                 continue
 
                             clean_path = urlparse(href).path.lower()
@@ -200,7 +185,7 @@ class MedicalWebScraper:
         urls = list(dict.fromkeys(urls))[:max_results]
         logger.info("Final trusted URLs: %d | %s", len(urls), urls)
         return urls
-    
+
     @classmethod
     def _extract_sections(cls, root) -> List[Tuple[str, List[str]]]:
         sections, header, units = [], "Overview", []
@@ -222,31 +207,29 @@ class MedicalWebScraper:
         """
         Scrapes raw web pages, extracts clean prose, and builds structured,
         metadata-enriched chunks for RAG embedding.
-        
+
         Includes post-redirect hostname verification and HTML Content-Type validation.
         """
         logger.info("📄 Re-structuring text layers into unified MD format from: %s", url)
         try:
-            # Execute GET with redirect tracking and timeouts
             response = self.session.get(
                 url,
                 headers=self.headers,
                 timeout=(4, 10),
-                allow_redirects=True
+                allow_redirects=True,
             )
             if response.status_code == 403:
                 logger.warning(
-                "Access denied (403) by source: %s. "
-                "Skipping this URL and continuing with other sources.",
-                url,
-            )
+                    "Access denied (403) by source: %s. "
+                    "Skipping this URL and continuing with other sources.",
+                    url,
+                )
                 return []
             response.raise_for_status()
-            
 
             # Guardrail 1: Post-redirect domain check
             all_trusted = self.NUTRITION_DOMAINS + self.CLINICAL_DOMAINS
-            if not self._is_allowed_domain(response.url, all_trusted):
+            if not is_allowed_domain(response.url, all_trusted):
                 logger.warning("🚫 Rejected redirect to untrusted domain: %s", response.url)
                 return []
 
@@ -266,21 +249,8 @@ class MedicalWebScraper:
             for tag in soup(["script", "style", "nav", "header", "footer", "form", "aside", "iframe"]):
                 tag.extract()
 
-            # Exact hostname / subdomain metadata lookup using final redirected URL
-            parsed_domain = (urlparse(response.url).hostname or "").lower().rstrip(".")
-            matched_key = next(
-                (
-                    domain
-                    for domain in TRUSTED_WEB_SOURCES
-                    if parsed_domain == domain or parsed_domain.endswith(f".{domain}")
-                ),
-                None,
-            )
-            source_info = TRUSTED_WEB_SOURCES.get(
-                matched_key,
-                {"name": "Trusted Source", "score": 7},
-            )
-
+            # Shared host/subdomain metadata lookup using final redirected URL
+            source_info = match_trusted_source(response.url)
             source_org = source_info["name"]
             trust_score = source_info["score"]
 
@@ -288,7 +258,7 @@ class MedicalWebScraper:
             condition = (query_condition or "").strip().lower()
             if not condition:
                 condition = title_text.strip().lower()
-                
+
             root = soup.find("article") or soup.find("main") or soup
             sections = self._extract_sections(root)
             if not sections:
@@ -320,7 +290,7 @@ class MedicalWebScraper:
                         size += len(u)
 
             return chunks_payload
-        
+
         except requests.exceptions.HTTPError as exc:
             logger.warning("HTTP error while fetching %s: %s", url, exc)
             return []

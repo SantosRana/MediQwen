@@ -1,42 +1,95 @@
 from pathlib import Path
 import re
+from typing import Any, Dict, FrozenSet, Optional, Pattern, Tuple
 
+# ---------------------------------------------------------------------------
+# Paths & Storage
+# ---------------------------------------------------------------------------
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+BASE_DIR = PROJECT_ROOT  # backward-compatible alias
+SKILLS_DIR = PROJECT_ROOT / "config" / "skills"
 
-# Model Configuration
-MODEL_ID = "mediqwen:latest"  # Direct Ollama /api/chat model naming
-
-# Device & Storage
-DEVICE = "auto"  # auto, cuda, cpu, mps
-BASE_DIR = Path(__file__).resolve().parent.parent
-CHROMA_PERSIST_DIR = str(BASE_DIR / "chroma_db")
+CHROMA_PERSIST_DIR = str(PROJECT_ROOT / "chroma_db")
 CHROMA_COLLECTION_NAME = "medical_kb"
 
-# Embeddings
+# ---------------------------------------------------------------------------
+# Model, Embeddings & Ollama Runtime Configuration
+# ---------------------------------------------------------------------------
+MODEL_ID = "mediqwen:latest"  # Direct Ollama /api/chat model naming
+OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
+
+DEVICE = "auto"  # auto, cuda, cpu, mps
 EMBEDDING_MODEL = "BAAI/bge-large-en-v1.5"
 
-# Safety Controls
-ENABLE_SAFETY_CHECKS = True
+OLLAMA_CONNECT_TIMEOUT = 10
+OLLAMA_VISUAL_READ_TIMEOUT = 60
+OLLAMA_GENERATION_READ_TIMEOUT = 600
+OLLAMA_VISUAL_TIMEOUT: Tuple[int, int] = (
+    OLLAMA_CONNECT_TIMEOUT,
+    OLLAMA_VISUAL_READ_TIMEOUT,
+)
+OLLAMA_GENERATION_TIMEOUT: Tuple[int, int] = (
+    OLLAMA_CONNECT_TIMEOUT,
+    OLLAMA_GENERATION_READ_TIMEOUT,
+)
+
+OLLAMA_NUM_CTX = 4096
+OLLAMA_VISUAL_MAX_TOKENS = 128
+OLLAMA_DEFAULT_MAX_TOKENS = 512
+OLLAMA_EXTENDED_MAX_TOKENS = 768  # multimodal triage & emergency escalations
+
+# ---------------------------------------------------------------------------
+# Retrieval, Evidence & Web Cache Thresholds
+# ---------------------------------------------------------------------------
 EVIDENCE_FILTER_ENABLED: bool = True
 
+LOCAL_RETRIEVAL_K = 8
+LOCAL_FINAL_TOP_K = 3
+LOCAL_SCORE_THRESHOLD = 0.55
+
+WEB_SEARCH_MAX_RESULTS = 4
+WEB_EVIDENCE_KEEP_K = 4
+WEB_FALLBACK_TOP_K = 3
+MIN_CHUNK_CHARS = 120
+
+# Single source of truth for trusted web domains, authority scores, and scopes.
+TRUSTED_WEB_SOURCES: Dict[str, Dict[str, Any]] = {
+    "nhs.uk": {"name": "NHS", "score": 10, "domains": ("clinical", "nutrition")},
+    "who.int": {"name": "WHO", "score": 10, "domains": ("clinical",)},
+    "medlineplus.gov": {"name": "MedlinePlus (NIH)", "score": 10, "domains": ("clinical", "nutrition")},
+    "cdc.gov": {"name": "CDC", "score": 10, "domains": ("clinical",)},
+    "ods.od.nih.gov": {"name": "NIH Office of Dietary Supplements", "score": 10, "domains": ("nutrition",)},
+    "nutrition.gov": {"name": "USDA Nutrition.gov", "score": 9, "domains": ("nutrition",)},
+    "mayoclinic.org": {"name": "Mayo Clinic", "score": 9, "domains": ("clinical", "nutrition")},
+    "hsph.harvard.edu": {"name": "Harvard T.H. Chan School of Public Health", "score": 9, "domains": ("nutrition",)},
+}
+
+# ---------------------------------------------------------------------------
 # Regex Search Tokens & Filler Normalizers
+# ---------------------------------------------------------------------------
 TOKEN_REGEX = re.compile(r"\b\w+\b")
 
-STRUCTURAL_PHRASES = [
+STRUCTURAL_PHRASES: Tuple[Pattern[str], ...] = (
     re.compile(r"\bwhat (are|is) (the|its)?\b", re.IGNORECASE),
     re.compile(r"\bhow (can|do) i (treat|manage|prevent)\b", re.IGNORECASE),
     re.compile(r"\btell me about\b", re.IGNORECASE),
-]
+)
 
-QUERY_FILLERS = [
+QUERY_FILLERS: Tuple[Pattern[str], ...] = (
     re.compile(r"\bplease\b", re.IGNORECASE),
     re.compile(r"\bcan you\b", re.IGNORECASE),
     re.compile(r"\bcould you\b", re.IGNORECASE),
-]
+)
 
+PRONOUN_RE = re.compile(
+    r"\b(?:it|its|this|that|they|them|these|those)\b",
+    re.IGNORECASE,
+)
 
+# ---------------------------------------------------------------------------
 # Intent Keywords for Web Search Scoping
-
-ALLERGY_KEYWORDS = {
+# ---------------------------------------------------------------------------
+ALLERGY_KEYWORDS: FrozenSet[str] = frozenset({
     # Allergy terminology
     "allergy", "allergies", "allergic", "allergen", "allergens",
     "hypersensitivity", "sensitization", "sensitisation",
@@ -65,10 +118,9 @@ ALLERGY_KEYWORDS = {
     "hay fever", "allergic rhinitis",
     "food allergy", "contact allergy",
     "drug allergy", "seasonal allergy",
-}
+})
 
-
-NUTRITION_KEYWORDS = {
+NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
     # General nutrition
     "diet", "diets", "dietary",
     "food", "foods", "nutrition", "nutritional",
@@ -126,11 +178,12 @@ NUTRITION_KEYWORDS = {
     "gluten-free", "lactose-free",
     "low-carb", "low-fat",
     "high-protein",
-}
+})
 
-
-# FSM & Intent Keywords (Used in run_dialogue_manager)
-AFFIRMATION_EXPRESSIONS = {
+# ---------------------------------------------------------------------------
+# FSM & Clarification Expressions
+# ---------------------------------------------------------------------------
+AFFIRMATION_EXPRESSIONS: FrozenSet[str] = frozenset({
     "yes",
     "yeah",
     "yep",
@@ -151,10 +204,9 @@ AFFIRMATION_EXPRESSIONS = {
     "please continue",
     "continue",
     "i'm listening",
-    
-}
+})
 
-NEGATION_EXPRESSIONS = {
+NEGATION_EXPRESSIONS: FrozenSet[str] = frozenset({
     "no",
     "nope",
     "nah",
@@ -165,7 +217,7 @@ NEGATION_EXPRESSIONS = {
     "wrong",
     "neither",
     "cancel",
-}
+})
 
 # Brief conversational acknowledgments that preserve an active clinical state
 # and subject without triggering retrieval; broader casual turns close the
@@ -179,15 +231,41 @@ CASUAL_ACK_RE = re.compile(
     re.IGNORECASE,
 )
 
-GENERIC_CONDITION_LABELS = frozenset({
+# Continuation patterns for explicit generic sameness anchoring on multimodal turns.
+# Specific subject continuation (e.g., "image of my <existing_subject>") is built
+# dynamically in run_dialogue_manager so a new subject clears stale state.
+CONTINUATION_PATTERNS: Tuple[Pattern[str], ...] = (
+    re.compile(r"\b(same|previous)\s+(condition|rash|symptom|lesion|spot)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(image|photo|picture)\s+of\s+my\s+(?:condition|rash|symptom|lesion|spot|issue|problem)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bdoes\s+this\s+look\s+(similar|like\s+the\s+same)\b", re.IGNORECASE),
+    re.compile(r"\b(another|additional)\s+(image|photo|picture)\s+of\s+the\s+same\b", re.IGNORECASE),
+)
+
+# ---------------------------------------------------------------------------
+# Merged Stopwords, Non-Topic Terms & Scaffold Words
+# ---------------------------------------------------------------------------
+STOPWORDS: FrozenSet[str] = frozenset({
+    "i", "me", "my", "myself", "we", "our", "ours", "you", "your", "yours",
+    "he", "him", "his", "she", "her", "it", "its", "they", "them", "their",
+    "a", "an", "the", "is", "am", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did", "can", "could", "should", "would",
+    "to", "of", "in", "for", "on", "with", "at", "by", "from", "up", "about",
+    "into", "over", "after", "this", "that", "these", "those",
+})
+
+# Unified set of non-entity words, generic condition labels, container nouns,
+# predicate modifiers/verbs, and stopwords that must not be treated as topics.
+NON_TOPIC_WORDS: FrozenSet[str] = STOPWORDS | frozenset({
+    # Generic metadata/condition labels
     "general health",
     "general medicine",
     "unknown",
     "overview",
     "notes",
-})
-
-NON_TOPIC_WORDS = frozenset({
+    # Container / filler nouns
     "option", "options",
     "way", "ways",
     "method", "methods",
@@ -197,51 +275,30 @@ NON_TOPIC_WORDS = frozenset({
     "info", "information",
     "advice", "help",
     "step", "steps",
-})
-
-NON_ENTITY_PREDICATE_WORDS = frozenset({
+    # Non-entity predicates, qualifiers & action verbs
     "much", "many", "more", "else", "other", "another",
-    "work", "works", "working", "help", "helps", "helping",
+    "work", "works", "working", "helps", "helping",
     "safe", "safety", "good", "bad", "better", "worse",
     "normal", "serious", "dangerous", "effective", "harmful",
     "take", "taking", "eat", "eating", "drink", "drinking",
     "use", "used", "using", "apply",
 })
 
-PRONOUN_RE = re.compile(
-    r"\b(?:it|its|this|that|they|them|these|those)\b",
-    re.IGNORECASE,
-)
+# Stopwords + conversational query starters & contraction fragments
+SCAFFOLD_WORDS: FrozenSet[str] = STOPWORDS | frozenset({
+    "what", "whats", "how", "when", "where", "which", "who", "why", "and", "or",
+    "tell", "please", "any", "some", "there", "available", "know", "explain",
+    "give", "list", "info", "information",
+    # contraction fragments
+    "s", "ve", "re", "ll", "d", "t", "m",
+    "ive", "im", "dont", "isnt", "cant", "wont", "didnt", "doesnt", "thats", "theres",
+})
 
-DOMAIN_USAGE_CUE_RE = re.compile(
-    r"\b(?:work(?:s|ing)?|help(?:s|ing)?|safe(?:ty)?|take|taking|eat|eating|"
-    r"drink|drinking|apply|using|good for|bad for|harmful|effective)\b",
-    re.IGNORECASE,
-)
-
-# Continuation Patterns (Used in run_dialogue_manager for sameness anchoring)
-CONTINUATION_PATTERNS = [
-    r"\b(same|previous)\s+(condition|rash|symptom|lesion|spot)\b",
-    r"\b(image|photo|picture)\s+of\s+my\s+(?:condition|[a-zA-Z\s]+)\b",
-    r"\bdoes\s+this\s+look\s+(similar|like\s+the\s+same)\b",
-    r"\b(another|additional)\s+(image|photo|picture)\s+of\s+the\s+same\b",
-]
-
-# Trusted Web Domain Scoring for Fallback Search
-TRUSTED_WEB_SOURCES = {
-    "nhs.uk": {"name": "NHS", "score": 10},
-    "who.int": {"name": "WHO", "score": 10},
-    "medlineplus.gov": {"name": "MedlinePlus (NIH)", "score": 10},
-    "cdc.gov": {"name": "CDC", "score": 10},
-    "ods.od.nih.gov": {"name": "NIH Office of Dietary Supplements", "score": 10},
-    "nutrition.gov": {"name": "USDA Nutrition.gov", "score": 9},
-    "mayoclinic.org": {"name": "Mayo Clinic", "score": 9},
-    "hsph.harvard.edu": {"name": "Harvard T.H. Chan School of Public Health", "score": 9},
-}
-
-# Regex subject extractor with dynamic term fallback for multimodal turns
-MEDICAL_SUBJECT_PATTERNS = [
-    # --- Infectious / Zoonotic / Viral (Fixes Rabies & Common Pathogens) ---
+# ---------------------------------------------------------------------------
+# Precompiled Clinical Subject Patterns & Extraction Helpers
+# ---------------------------------------------------------------------------
+_RAW_MEDICAL_SUBJECT_PATTERNS: Tuple[str, ...] = (
+    # --- Infectious / Zoonotic / Viral ---
     r"\b(rabies|hydrophobia)\b",
     r"\b(tetanus|lockjaw)\b",
     r"\b(sepsis|septicemia)\b",
@@ -350,10 +407,33 @@ MEDICAL_SUBJECT_PATTERNS = [
     # --- Broad Presentation Fallbacks ---
     r"\b(fevers?|infections?|allergic reactions?|inflammation)\b",
     r"\b(fatigue|weight loss|weight gain)\b",
-]
+)
+
+MEDICAL_SUBJECT_PATTERNS: Tuple[Pattern[str], ...] = tuple(
+    re.compile(p, re.IGNORECASE) for p in _RAW_MEDICAL_SUBJECT_PATTERNS
+)
+
+
+def match_medical_subject(text: str) -> Optional[str]:
+    """Return the earliest medical subject match (breaking ties by longest span)."""
+    best_match: Optional[re.Match[str]] = None
+    best_key: Optional[Tuple[int, int]] = None
+
+    for pattern in MEDICAL_SUBJECT_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            span_text = match.group(1).strip()
+            # Earliest start index wins; longest span breaks ties at the same start.
+            key = (match.start(1), -len(span_text))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_match = match
+
+    return best_match.group(1).strip() if best_match else None
+
 
 # Subject-Bearing Intents (Filtered subset explicitly tied to noun phrases)
-SUBJECT_EXTRACTION_INTENTS = (
+SUBJECT_EXTRACTION_INTENTS: Tuple[str, ...] = (
     "treatment",
     "treatment options",
     "recommended treatment",
@@ -381,10 +461,11 @@ SUBJECT_EXTRACTION_INTENTS = (
     "deficiency",
 )
 
-# Compile dynamic regex patterns using ONLY subject-bearing intents
-_subject_intent_block = "|".join(re.escape(intent) for intent in SUBJECT_EXTRACTION_INTENTS)
+_subject_intent_block = "|".join(
+    re.escape(intent) for intent in SUBJECT_EXTRACTION_INTENTS
+)
 
-DYNAMIC_SUBJECT_PATTERNS = [
+DYNAMIC_SUBJECT_PATTERNS: Tuple[Pattern[str], ...] = (
     re.compile(
         rf"\b(?:{_subject_intent_block})\s+"
         r"(?:of|for|about|on)\s+"
@@ -400,23 +481,4 @@ DYNAMIC_SUBJECT_PATTERNS = [
         r"\bwhat\s+is\s+([^?.!,]+)",
         re.IGNORECASE,
     ),
-]
-
-STOPWORDS = {
-    "i", "me", "my", "myself", "we", "our", "ours", "you", "your", "yours", 
-    "he", "him", "his", "she", "her", "it", "its", "they", "them", "their", 
-    "a", "an", "the", "is", "am", "are", "was", "were", "be", "been", "being", 
-    "have", "has", "had", "do", "does", "did", "can", "could", "should", "would",
-    "to", "of", "in", "for", "on", "with", "at", "by", "from", "up", "about", 
-    "into", "over", "after", "this", "that", "these", "those"
-}
-
-# Expanded Scaffold Set: Combined stop words + conversational query starters
-_SCAFFOLD_WORDS = STOPWORDS | {
-    "what", "whats", "how", "when", "where", "which", "who", "why", "and", "or",
-    "tell", "please", "any", "some", "there", "available", "know", "explain",
-    "give", "list", "info", "information",
-    # contraction fragments
-    "s", "ve", "re", "ll", "d", "t", "m",
-    "ive", "im", "dont", "isnt", "cant", "wont", "didnt", "doesnt", "thats", "theres",
-}
+)

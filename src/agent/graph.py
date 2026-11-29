@@ -6,72 +6,56 @@ and visual-first risk classification.
 """
 
 import logging
+from typing import Literal
 from langgraph.graph import StateGraph, START, END
 from agent.state import AgentState
-from agent.nodes import (
-    run_dialogue_manager, 
-    run_risk_classification, 
-    run_multimodal_processing, 
-    run_vector_search, 
-    run_web_search_tool,
-    safe_refusal_node,
-    run_qwen_generation,
-    run_visual_subject_extraction
-)
 
 logger = logging.getLogger("graph_orchestrator")
 
-# Instantiate LangGraph overall workflow builder
-workflow = StateGraph(AgentState)
-
-# Register All Concrete Working Processing Nodes
-workflow.add_node("dialogue_manager", run_dialogue_manager)
-workflow.add_node("multimodal_processor", run_multimodal_processing)
-workflow.add_node("classifier", run_risk_classification)
-workflow.add_node("retriever", run_vector_search)
-workflow.add_node("web_search_tool", run_web_search_tool)
-workflow.add_node("safe_refusal_node", safe_refusal_node)
-workflow.add_node("generator", run_qwen_generation)
-workflow.add_node("visual_subject_extractor", run_visual_subject_extraction)
 
 # =======================================================================
 # 🌐 CONDITIONAL ROUTING FUNCTIONS
 # =======================================================================
 
-def dialogue_fsm_switchboard(state: AgentState) -> str:
+def dialogue_fsm_switchboard(
+    state: AgentState,
+) -> Literal["blocked_refusal", "generator", "multimodal_processor", "classifier"]:
     """
     Routes execution based on the Dialogue Manager FSM state.
 
-    - BLOCKED → Safe refusal
-    - CHAT → Generator (Bypasses classification & retrieval)
-    - CLINICAL → Risk classifier / Multimodal router
-    - MULTIMODAL_TRIAGE → Multimodal processor
+    - BLOCKED -> Safe refusal
+    - CHAT -> Generator (Bypasses classification & retrieval)
+    - CLINICAL -> Risk classifier / Multimodal router
+    - MULTIMODAL_TRIAGE -> Multimodal processor
     """
     active_state = state.get("dialog_state", "chat").lower().strip()
 
     if active_state == "blocked":
-        logger.info("🛑 FSM Switchboard: [BLOCKED] → Safe Refusal")
+        logger.info("🛑 FSM Switchboard: [BLOCKED] -> Safe Refusal")
         return "blocked_refusal"
 
     if active_state == "chat":
-        logger.info("💬 FSM Switchboard: [CHAT] → Generator")
+        logger.info("💬 FSM Switchboard: [CHAT] -> Generator")
         return "generator"
 
-    # Route multimodal turns to the visual preprocessor first
     if active_state == "multimodal_triage":
-        logger.info("📸 FSM Switchboard: [MULTIMODAL] → Pre-processing Image Before Classification")
+        logger.info("📸 FSM Switchboard: [MULTIMODAL] -> Pre-processing Image Before Classification")
         return "multimodal_processor"
 
     if active_state == "clinical":
-        logger.info("🩺 FSM Switchboard: [CLINICAL] → Risk Classifier")
+        logger.info("🩺 FSM Switchboard: [CLINICAL] -> Risk Classifier")
         return "classifier"
 
     logger.warning(
-        f"⚠️ Unknown dialogue state [{active_state.upper()}]. Defaulting to Generator."
+        "⚠️ Unknown dialogue state [%s]. Defaulting to Generator.",
+        active_state.upper(),
     )
     return "generator"
 
-def post_classification_router(state: AgentState) -> str:
+
+def post_classification_router(
+    state: AgentState,
+) -> Literal["visual_subject_extractor", "retriever", "generator"]:
     """
     Routes after the risk classifier.
 
@@ -104,21 +88,17 @@ def should_run_web_search(state: AgentState) -> bool:
     )
 
 
-def knowledge_base_router(state: AgentState) -> str:
+def knowledge_base_router(
+    state: AgentState,
+) -> Literal["generator", "web_search_tool", "safe_refusal_node"]:
     """
-    Evaluates intent-driven retrieval status and enforces evidence grounding.
+    Evaluates retrieval outcomes after local vector search and enforces evidence grounding.
     Allows online emergency requests to attempt trusted web retrieval before falling back to generator.
     """
-    requires_retrieval = state.get("requires_retrieval", False)
     context = state.get("retrieved_context", [])
     is_emergency = str(state.get("risk_level", "LOW")).upper() == "EMERGENCY"
 
-    # 1. Deferred RAG Short-Circuit: Skip retrieval if not requested
-    if not requires_retrieval:
-        logger.info("⏩ Retrieval not requested for this turn. Short-circuiting directly to Generator.")
-        return "generator"
-
-    # 2. Context Found: Proceed to grounded generation
+    # 1. Context Found: Proceed to grounded generation
     if context:
         logger.info(
             "✅ RAG context located (%d chunks). Routing to generator.",
@@ -126,7 +106,7 @@ def knowledge_base_router(state: AgentState) -> str:
         )
         return "generator"
 
-    # 3. Local retrieval missed (0 chunks): attempt trusted web retrieval when online
+    # 2. Local retrieval missed (0 chunks): attempt trusted web retrieval when online
     if should_run_web_search(state):
         logger.warning(
             "🌐 Local retrieval miss | emergency=%s | trying web fallback",
@@ -134,7 +114,7 @@ def knowledge_base_router(state: AgentState) -> str:
         )
         return "web_search_tool"
 
-    # 4. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
+    # 3. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
     if is_emergency:
         logger.warning(
             "🚨 Emergency retrieval miss in offline mode. "
@@ -142,12 +122,14 @@ def knowledge_base_router(state: AgentState) -> str:
         )
         return "generator"
 
-    # 5. Offline non-emergency miss: enforce safe refusal
+    # 4. Offline non-emergency miss: enforce safe refusal
     logger.warning("🛡️ Offline retrieval miss. Routing to safe refusal.")
     return "safe_refusal_node"
 
 
-def web_search_validation_router(state: AgentState) -> str:
+def web_search_validation_router(
+    state: AgentState,
+) -> Literal["generator", "safe_refusal_node"]:
     """Route after web retrieval validation while preserving emergency-safe handling."""
     context = state.get("retrieved_context", [])
     is_emergency = str(state.get("risk_level", "LOW")).upper() == "EMERGENCY"
@@ -165,77 +147,68 @@ def web_search_validation_router(state: AgentState) -> str:
     logger.error("❌ Web retrieval returned no verified documents.")
     return "safe_refusal_node"
 
-def post_visual_extraction_router(state: AgentState) -> str:
+
+def post_visual_extraction_router(
+    state: AgentState,
+) -> Literal["retriever", "generator"]:
     """Route after visual subject extraction based on image validation status and retrieval requirements."""
     if state.get("image_validation_status") == "non_medical" or not state.get("requires_retrieval", False):
         return "generator"
-    
+
     return "retriever"
 
+
 # =======================================================================
-# 🔗 GRAPH EDGE BINDINGS
+# 🔗 GRAPH BUILDER
 # =======================================================================
-# 1. Mandatory Graph Entrypoint Edge
-workflow.add_edge(START, "dialogue_manager")
 
-# 2. Master FSM Switchboard Edge Routing
-workflow.add_conditional_edges(
-    "dialogue_manager",
-    dialogue_fsm_switchboard,
-    {
-        "blocked_refusal": "safe_refusal_node",
-        "generator": "generator",
-        "multimodal_processor": "multimodal_processor",
-        "classifier": "classifier",
-    }
-)
+def build_graph():
+    """
+    Lazily imports node implementations (preventing model/DB initialization at import time),
+    wires the MediQwen StateGraph, and returns the compiled application.
+    """
+    from agent.nodes import (
+        run_dialogue_manager,
+        run_risk_classification,
+        run_multimodal_processing,
+        run_vector_search,
+        run_web_search_tool,
+        safe_refusal_node,
+        run_qwen_generation,
+        run_visual_subject_extraction,
+    )
 
-workflow.add_edge("multimodal_processor", "classifier")
+    workflow = StateGraph(AgentState)
 
-# 3. Post-Classification Conditional Routing
-workflow.add_conditional_edges(
-    "classifier",
-    post_classification_router,
-    {
-        "visual_subject_extractor": "visual_subject_extractor",
-        "retriever": "retriever",
-        "generator": "generator",
-    }
-)
+    workflow.add_node("dialogue_manager", run_dialogue_manager)
+    workflow.add_node("multimodal_processor", run_multimodal_processing)
+    workflow.add_node("classifier", run_risk_classification)
+    workflow.add_node("retriever", run_vector_search)
+    workflow.add_node("web_search_tool", run_web_search_tool)
+    workflow.add_node("safe_refusal_node", safe_refusal_node)
+    workflow.add_node("generator", run_qwen_generation)
+    workflow.add_node("visual_subject_extractor", run_visual_subject_extraction)
 
-# 4. Post-Visual Extraction Conditional Routing
-workflow.add_conditional_edges(
-    "visual_subject_extractor",
-    post_visual_extraction_router,
-    {
-        "retriever": "retriever",
-        "generator": "generator",
-    }
-)
+    workflow.add_edge(START, "dialogue_manager")
 
-# 5. Retriever Exit Conditional Edge Routing
-workflow.add_conditional_edges(
-    "retriever",
-    knowledge_base_router,
-    {
-        "generator": "generator",
-        "web_search_tool": "web_search_tool",
-        "safe_refusal_node": "safe_refusal_node",
-    }
-)
+    workflow.add_conditional_edges(
+        "dialogue_manager",
+        dialogue_fsm_switchboard,
+        {
+            "blocked_refusal": "safe_refusal_node",
+            "generator": "generator",
+            "multimodal_processor": "multimodal_processor",
+            "classifier": "classifier",
+        },
+    )
 
-# 6. Web Search Validation Edge Routing
-workflow.add_conditional_edges(
-    "web_search_tool",
-    web_search_validation_router,
-    {
-        "generator": "generator",
-        "safe_refusal_node": "safe_refusal_node",
-    }
-)
+    workflow.add_edge("multimodal_processor", "classifier")
+    workflow.add_conditional_edges("classifier", post_classification_router)
+    workflow.add_conditional_edges("visual_subject_extractor", post_visual_extraction_router)
+    workflow.add_conditional_edges("retriever", knowledge_base_router)
+    workflow.add_conditional_edges("web_search_tool", web_search_validation_router)
 
-workflow.add_edge("safe_refusal_node", END)
-workflow.add_edge("generator", END)
+    workflow.add_edge("safe_refusal_node", END)
+    workflow.add_edge("generator", END)
 
-# Compile finalized execution application
-app = workflow.compile()
+    return workflow.compile()

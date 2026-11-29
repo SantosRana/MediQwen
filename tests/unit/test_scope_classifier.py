@@ -1,7 +1,7 @@
 # tests/unit/test_scope_classifier.py
 
 import pytest
-from src.safety.scope_classifier import (
+from src.classifier.scope_classifier import (
     BGEScopeClassifier,
     classify_scope_with_gate,
 )

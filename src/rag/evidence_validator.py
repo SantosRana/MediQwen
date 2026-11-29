@@ -1,32 +1,18 @@
+# src/rag/evidence_validator.py
 """
 Evidence validation between hybrid retrieval and generation (MediQwen).
-
-Checks the documents returned by MedicalVectorStore.hybrid_search():
-  * subject - does the chunk belong to the condition being asked about?
-  * intent  - does its section_header cover what was asked (treatment, causes, ...)?
-
-Returns the best documents (at least one per requested intent when available)
-plus a status. Pure Python: no models, no extra dependencies.
-
-    kept, status, reason = validate_evidence(search_results, intent)
-
-Status:
-    SUFFICIENT    a chunk about the right condition covers every requested intent
-    PARTIAL       right condition, but some requested intent has no matching chunk
-                  (or the subject could not be verified)
-    INSUFFICIENT  nothing retrieved is about the asked condition -> kept == []
 """
 
 import logging
 import re
 from typing import Any, List, Sequence, Tuple
 
-from rag.vector_store import _content_tokens
 from tools.intent_resolver import (
     INTENT_HEADER_REGEX,
     QueryIntent,
     extract_standalone_topic,
 )
+from tools.text_utils import content_tokens
 
 logger = logging.getLogger("mediqwen_evidence")
 
@@ -38,7 +24,7 @@ _OVERVIEW_RX = re.compile(
             "overview", "key facts", "what is",
             "definition", "introduction", "about", "summary",
         )
-    ) + ")",
+    ) + r")\b",
     re.IGNORECASE,
 )
 
@@ -58,6 +44,7 @@ def _phrase_in_body(topic: str, body: str) -> bool:
     norm_body = _normalize_phrase(body)
     return bool(re.search(rf"\b{re.escape(norm_topic)}\b", norm_body))
 
+
 def validate_evidence(
     docs: Sequence[Any],
     intent: QueryIntent,
@@ -65,13 +52,6 @@ def validate_evidence(
 ) -> Tuple[List[Any], str, str]:
     """
     Filter and order retrieved Documents. Returns (kept_docs, status, reason).
-
-    Subject rank per chunk:
-        2  condition/title names every meaningful token of the asked topic
-        1  no topic to check, or complete topic phrase appears in chunk body
-           but is not fully verified by condition/title metadata
-        0  topic not found anywhere in the chunk -> dropped
-    Only rank-2 chunks count as verified subject evidence for SUFFICIENT.
     """
     if not docs or keep <= 0:
         return [], INSUFFICIENT, "no_candidates"
@@ -80,7 +60,7 @@ def validate_evidence(
     explicit_intent = bool(raw_wanted)
     wanted = raw_wanted if explicit_intent else ["overview"]
     topic = intent.subject or extract_standalone_topic(intent) or ""
-    want = _content_tokens(topic)
+    want = content_tokens(topic)
 
     items = []  # (doc, subject_rank, intents matched by section_header)
     for doc in docs:
@@ -88,7 +68,7 @@ def validate_evidence(
         condition = meta.get("condition", "")
         title = meta.get("title", "")
         header = meta.get("section_header", "") or ""
-        named = _content_tokens(f"{condition} {title}")
+        named = content_tokens(f"{condition} {title}")
         body_text = getattr(doc, "page_content", "") or ""
 
         if not want:
@@ -114,7 +94,6 @@ def validate_evidence(
         hdr = hdr.strip().lower()
         return hdr == "notes" or (hdr == "overview" and "overview" not in wanted)
 
-    # Best chunk for each requested intent first
     order = sorted(
         range(len(items)),
         key=lambda n: (-items[n][1], -len(items[n][2]), _is_filler(n)),
@@ -127,16 +106,13 @@ def validate_evidence(
             picked.append(n)
 
     if explicit_intent:
-        # Only fill remaining slots with chunks that matched at least one requested intent
         picked += [n for n in order if items[n][2] and n not in picked]
     else:
-        # Definition/general query: allow general topic chunks to fill remaining slots
         picked += [n for n in order if n not in picked]
 
     selected_indices = picked[:keep]
     kept = [items[n][0] for n in selected_indices]
 
-    # Evaluate coverage strictly across the chunks actually retained in `kept`
     strong = [items[n][2] for n in selected_indices if items[n][1] == 2]
     covered = set().union(*strong) if strong else set()
     gaps = [i for i in wanted if i not in covered]

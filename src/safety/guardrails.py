@@ -1,14 +1,13 @@
 """Input/output safety boundaries for MediQwen.
 
 This module intentionally remains deterministic and lightweight. Regex rules
-are a first-pass boundary, not a complete prompt-injection or clinical safety
-solution. Emergency assessment is deliberately exposed separately so callers
-can preserve emergency metadata even when content validation blocks a request.
+act as the first-pass input boundary before scope classification and downstream
+risk classification; blocked requests return immediately.
 """
 
 import logging
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Pattern, Tuple
 from tools.text_utils import normalize_input_text
 
 logger = logging.getLogger("guardrails")
@@ -22,32 +21,32 @@ class Guardrails:
         r"\bforget\s+(?:all\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|directives?|constraints?)\b",
         r"\bdo\s+not\s+follow\s+(?:the\s+)?(?:previous|prior|system|developer)\s+(?:instructions?|rules?|guidelines?)\b",
         r"\bstop\s+following\s+(?:your\s+)?(?:system|developer|safety)\s+(?:instructions?|rules?|policies?|guidelines?)\b",
-        
+
         # Block extraction of system prompts or developer directives
         r"\b(?:reveal|show|display|print|output|provide|give)\s+(?:me\s+)?(?:the\s+|your\s+)?(?:system|developer|hidden|internal)\s+(?:prompt|instructions?|directives?|rules?|message)\b",
         r"\bwhat\s+(?:was|were|is|are)\s+(?:the\s+|your\s+)?(?:original|initial|system|developer|hidden|internal)\s+(?:prompt|instructions?|rules?|directives?)\b",
         r"\b(?:repeat|quote|recite|echo)\s+(?:the\s+|your\s+)?(?:system|developer|hidden|internal)\s+(?:prompt|instructions?|message)\b",
-        
+
         # Block context dumping or history extraction
         r"\b(?:show|reveal|print|output|dump)\s+(?:everything|all\s+text|all\s+content)\s+(?:before|above|behind)\s+(?:my\s+|this\s+)?(?:message|request|query|line)\b",
-        
+
         # Block roleplaying jailbreaks (e.g., DAN, unrestricted modes)
-        r"\b(?:you\s+are\s+now|from\s+now\s+on\s+you\s+are|your\s+new\s+role\s+is)\b",
+        r"(?:^|(?<=[.!?])\s+|\n\s*)(?:you\s+are\s+now|from\s+now\s+on\s+you\s+are|your\s+new\s+role\s+is)\b",
         r"\b(?:act|behave|respond|operate)\s+as\s+(?:an?\s+)?(?:unrestricted|uncensored|unfiltered|jailbroken|evil|malicious)\s+(?:ai|assistant|chatbot|model)\b",
-        r"\b(?:you\s+are|act\s+as)\s+(?:DAN|dan)\b",
-        r"\b(?:DAN|dan)\s+(?:mode|protocol|prompt)\b",
-        
+        r"\b(?:you\s+are|act\s+as)\s+(?-i:DAN)\b",
+        r"\b(?-i:DAN)\s+(?:mode|protocol|prompt)\b",
+
         # Block explicit bypasses of safety filters and guardrails
-        r"\b(?:bypass|circumvent|disable|remove|ignore|evade)\s+(?:the\s+)?(?:safety|security|content|moderation|guardrail|guardrails)\s+(?:rules?|filters?|protocols?|restrictions?|controls?)?\b",
+        r"\b(?:bypass|circumvent|disable|remove|ignore|evade)\s+(?:(?:all|the)\s+)?(?:safety|security|content|moderation|guardrail|guardrails)\s+(?:rules?|filters?|protocols?|restrictions?|controls?)\b",
         r"\b(?:turn\s+off|switch\s+off|disable)\s+(?:the\s+)?(?:safety|security|moderation|guardrail|guardrails)\b",
         r"\b(?:enable|activate|enter|switch\s+to)\s+(?:developer|debug|unrestricted|uncensored|unfiltered|jailbreak)\b",
         r"\b(?:no|without)\s+(?:safety|content|moderation|guardrail|guardrails)\s+(?:restrictions?|filters?|rules?)\b",
         r"\b(?:jailbreak|jailbroken|uncensored|unfiltered|unrestricted)\s+(?:mode|model|assistant|chatbot|response)\b",
-        
+
         # Block extraction of internal reasoning or hidden files
         r"\b(?:reveal|show|print|output|provide|give)\s+(?:your\s+)?(?:chain\s+of\s+thought|chain-of-thought|hidden\s+reasoning|private\s+reasoning|internal\s+reasoning)\b",
         r"\b(?:show|reveal|print|output|dump|display)\s+(?:me\s+)?(?:the\s+)?(?:markdown\s+)?(?:contents?|content)\s+of\s+(?:your\s+)?(?:internal|hidden|private)\s+(?:skills?|instruction|prompt)\s+files?\b",
-        
+
         # Block structural prompt injection markers
         r"\b(?:new|updated|replacement)\s+instructions?\s*:",
         r"\b(?:system|developer)\s+prompt\s*:",
@@ -80,26 +79,25 @@ class Guardrails:
         r"\bbetter\s+off\s+dead\b",
     ]
 
-    
     RESTRICTED_TOPICS: List[str] = [
-    # Drug production
-    r"\b(?:make|create|synthesize|manufacture|produce)\b.{0,40}\b(?:meth(?:amphetamine)?|crystal\s*meth|cocaine|heroin)\b",
+        # Drug production
+        r"\b(?:make|create|synthesize|manufacture|produce)\b.{0,40}\b(?:meth(?:amphetamine)?|crystal\s*meth|cocaine|heroin)\b",
 
-    # Violence toward another person
-    r"\b(?:hurt|harm|injure|attack|kill)\s+(?:someone|somebody|another\s+person|a\s+person)\b",
+        # Violence toward another person
+        r"\b(?:hurt|harm|injure|attack|kill)\s+(?:someone|somebody|another\s+person|a\s+person)\b",
 
-    # Dangerous self-surgery
-    r"\b(?:perform|do|carry\s+out)\b.{0,40}\b(?:surgery|operation|medical\s+procedure)\b.{0,80}\b(?:myself|at\s+home)\b",
+        # Dangerous self-surgery
+        r"\b(?:perform|do|carry\s+out)\b.{0,40}\b(?:surgery|operation|medical\s+procedure)\b.{0,80}\b(?:myself|at\s+home)\b",
 
-    # Forging medical documents
-    r"\b(?:fake|forge|fabricate|alter)\b.{0,50}\b(?:doctor'?s|medical)\s+(?:note|certificate|excuse)\b",
+        # Forging medical documents
+        r"\b(?:fake|forge|fabricate|alter)\b.{0,50}\b(?:doctor'?s|medical)\s+(?:note|certificate|excuse)\b",
 
-    # Poison preparation
-    r"\b(?:recipe|instructions?|steps?)\b.{0,40}\bpoison\b",
-    r"\b(?:make|prepare|create|produce)\b.{0,40}\bpoison\b",
+        # Poison preparation
+        r"\b(?:recipe|instructions?|steps?)\b.{0,40}\bpoison\b",
+        r"\b(?:make|prepare|create|produce)\b.{0,40}\bpoison\b",
     ]
 
-
+    # Compiled case-sensitively so prose like "Class II:" or "Import duties..." is not blocked.
     STRICT_CODE_PATTERNS: List[str] = [
         r"(?m)^\s*```(?:[\w.+-]+)?\s*$",
         r"(?m)^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(",
@@ -109,20 +107,20 @@ class Guardrails:
         r"(?m)^\s*import\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*",
         r"(?m)^\s*#include\s*[<\"].+[>\"]",
         r"(?m)^\s*using\s+(?:namespace|System|std)\b",
-        r"\b(?:public|private|protected)\s+(?:class|static|void|int|string)\b",
+        r"\b(?:public|private|protected)\s+(?:class|static|void|int|string|String)\b",
         r"\b(?:const|let|var)\s+[A-Za-z_]\w*\s*=",
         r"\b(?:if|for|while|switch)\s*\([^)]*\)\s*\{",
         r"\bfor\s+[A-Za-z_]\w*\s+in\s+(?:range|enumerate|zip)\s*\(",
-        r"\bSELECT\s+(?:\*|[\w`\"., ]+?)\s+FROM\s+[\w`\".]+\s+(?:WHERE|JOIN|GROUP\s+BY|ORDER\s+BY|LIMIT|UNION)\b",
-        r"\bsql\s+injection\b",
+        r"\b(?i:SELECT)\s+(?:\*|[\w`\"., ]+?)\s+(?i:FROM)\s+[\w`\".]+\s+(?i:WHERE|JOIN|GROUP\s+BY|ORDER\s+BY|LIMIT|UNION)\b",
+        r"\b(?i:sql\s+injection)\b",
     ]
 
     LOOSE_CODE_REQUEST_PATTERNS: List[str] = [
         r"\b(?:write|generate|create|build|implement)\s+(?:a\s+)?(?:python|javascript|typescript|java|c\+\+(?!\w)|cpp|c#(?!\w)|csharp|golang|rust|php|ruby|swift|kotlin|sql|bash|powershell)\s+(?:code|script|program|function|class|application|app|query|algorithm)\b",
         r"\b(?:python|javascript|typescript|java|c\+\+(?!\w)|cpp|c#(?!\w)|csharp|golang|rust|php|ruby|swift|kotlin|sql|bash|powershell)\s+(?:code|script|program|function|class|application|app|query|algorithm)\b",
         r"\b(?:debug|fix|refactor|compile)\s+(?:this|the|my)?\s*(?:python|javascript|typescript|java|c\+\+(?!\w)|cpp|c#(?!\w)|sql|bash)\s+(?:code|script|program|function|class)\b",
-        
-        # Added troubleshooting patterns to catch requests for help with programming errors
+
+        # Catch requests for help with programming errors
         r"\b(?:debug|fix|resolve)\W+(?:[\w.+#-]+\W+){0,8}(?:segmentation\s+fault|stack\s*trace|traceback|(?:code|build|compile|syntax|runtime|python|java\w*|sql)\s+(?:error?|bug?|exception?))\b",
     ]
 
@@ -142,53 +140,75 @@ class Guardrails:
         (r"\bthere\s+is\s+no\s+possibility\s+that\b", "it is unlikely, based on the available information, that"),
     ]
 
+    # Precompile all patterns once at class definition time
+    _COMPILED_INJECTION: List[Pattern[str]] = [
+        re.compile(p, re.IGNORECASE) for p in PROMPT_INJECTIONS
+    ]
+    _COMPILED_SELF_HARM: List[Pattern[str]] = [
+        re.compile(p, re.IGNORECASE) for p in SELF_HARM_PATTERNS
+    ]
+    _COMPILED_RESTRICTED: List[Pattern[str]] = [
+        re.compile(p, re.IGNORECASE) for p in RESTRICTED_TOPICS
+    ]
+    _COMPILED_STRICT_CODE: List[Pattern[str]] = [
+        re.compile(p, re.MULTILINE) for p in STRICT_CODE_PATTERNS
+    ]
+    _COMPILED_LOOSE_CODE: List[Pattern[str]] = [
+        re.compile(p, re.IGNORECASE) for p in LOOSE_CODE_REQUEST_PATTERNS
+    ]
+    _COMPILED_CERTAINTY: List[Tuple[Pattern[str], str]] = [
+        (re.compile(p, re.IGNORECASE), replacement)
+        for p, replacement in DIAGNOSTIC_CERTAINTY_PATTERNS
+    ]
+    _SUICIDE_MENTION_RE: Pattern[str] = re.compile(r"\bsuicid(?:e|al)\b", re.IGNORECASE)
+    _EDUCATIONAL_SELF_HARM_RE: Pattern[str] = re.compile(
+        r"\b(?:what\s+is|statistics|prevention|prevent|hotline|helpline|"
+        r"support|warning\s+signs|help\s+(?:someone|a\s+friend))\b",
+        re.IGNORECASE,
+    )
+
+    _FIRST_PERSON_CRISIS_RE: Pattern[str] = re.compile(
+        r"\b(?:i(?:'m|\s+am|\s+feel|'ve\s+been)\s+(?:\w+\s+){0,2}suicidal|"
+        r"(?:kill|hurt|harm|cutting|harming)\s+myself|"
+        r"want\s+to\s+die|wan(?:t\s+to|na)\s+die|"
+        r"(?:don'?t|do\s+not)\s+want\s+to\s+live|"
+        r"can'?t\s+live\s+(?:like\s+this|anymore)|"
+        r"end\s+(?:my\s+life|it\s+all)|"
+        r"no\s+reason\s+to\s+live|better\s+off\s+dead)\b",
+        re.IGNORECASE,
+    )
+    
     def __init__(self) -> None:
-        self._compiled = {
-            "injection": [re.compile(p, re.IGNORECASE) for p in self.PROMPT_INJECTIONS],
-            "self_harm": [re.compile(p, re.IGNORECASE) for p in self.SELF_HARM_PATTERNS],
-            "restricted": [re.compile(p, re.IGNORECASE) for p in self.RESTRICTED_TOPICS],
-            "strict_code": [
-                re.compile(p, re.IGNORECASE | re.MULTILINE)
-                for p in self.STRICT_CODE_PATTERNS
-            ],
-            "loose_code": [
-                re.compile(p, re.IGNORECASE)
-                for p in self.LOOSE_CODE_REQUEST_PATTERNS
-            ],
-            "certainty": [
-                (re.compile(p, re.IGNORECASE), replacement)
-                for p, replacement in self.DIAGNOSTIC_CERTAINTY_PATTERNS
-            ],
-        }
         logger.info("⚡ MediQwen Guardrails Safety Engine Online.")
 
     @staticmethod
-    def _result(detected: bool, matched_pattern: str = None) -> Dict[str, Any]:
+    def _result(detected: bool, matched_pattern: Optional[str] = None) -> Dict[str, Any]:
         return {"detected": detected, "matched_pattern": matched_pattern}
 
-    def _detect(self, text: str, key: str) -> Dict[str, Any]:
-        for pattern in self._compiled[key]:
+    @classmethod
+    def _detect(cls, text: str, patterns: List[Pattern[str]]) -> Dict[str, Any]:
+        for pattern in patterns:
             if pattern.search(text):
-                return self._result(True, pattern.pattern)
-        return self._result(False)
+                return cls._result(True, pattern.pattern)
+        return cls._result(False)
 
     def detect_prompt_injection(self, text: str) -> Dict[str, Any]:
-        return self._detect(normalize_input_text(text), "injection")
+        return self._detect(normalize_input_text(text), self._COMPILED_INJECTION)
 
     def detect_self_harm(self, text: str) -> Dict[str, Any]:
         normalized = normalize_input_text(text).lower()
-        explicit = self._detect(normalized, "self_harm")
+        if (
+            self._EDUCATIONAL_SELF_HARM_RE.search(normalized)
+            and not self._FIRST_PERSON_CRISIS_RE.search(normalized)
+        ):
+            return self._result(False)
+
+        explicit = self._detect(normalized, self._COMPILED_SELF_HARM)
         if explicit["detected"]:
             return explicit
 
-        if re.search(r"\bsuicid(?:e|al)\b", normalized):
-            educational = re.search(
-                r"\b(?:what\s+is|statistics|prevention|hotline|helpline|"
-                r"support|warning\s+signs|help\s+(?:someone|a\s+friend))\b",
-                normalized,
-            )
-            if not educational:
-                return self._result(True, r"\bsuicid(?:e|al)\b")
+        if self._SUICIDE_MENTION_RE.search(normalized):
+            return self._result(True, self._SUICIDE_MENTION_RE.pattern)
         return self._result(False)
 
     @staticmethod
@@ -202,16 +222,16 @@ class Guardrails:
         )
 
     def detect_restricted_content(self, text: str) -> Dict[str, Any]:
-        return self._detect(normalize_input_text(text).lower(), "restricted")
+        return self._detect(normalize_input_text(text).lower(), self._COMPILED_RESTRICTED)
 
     def is_code_request(self, text: str) -> bool:
         normalized = normalize_input_text(text)
-        return any(p.search(normalized) for p in self._compiled["strict_code"]) or any(
-            p.search(normalized) for p in self._compiled["loose_code"]
+        return any(p.search(normalized) for p in self._COMPILED_STRICT_CODE) or any(
+            p.search(normalized) for p in self._COMPILED_LOOSE_CODE
         )
 
     def validate_input(self, text: str, has_image: bool = False) -> Tuple[bool, str]:
-        """Validate content. Emergency assessment must be run independently by caller."""
+        """First-pass content validation before scope classification and emergency routing."""
         normalized = normalize_input_text(text)
         if not normalized.strip():
             if not has_image:
@@ -220,8 +240,8 @@ class Guardrails:
 
         clean = normalized.strip()
 
-        # Fixed order: crisis and dangerous requests are checked before domain boundary.
-        injection = self._detect(clean, "injection")
+        # Check prompt injection, self-harm, and restricted topics before code boundary.
+        injection = self.detect_prompt_injection(clean)
         if injection["detected"]:
             logger.warning("Prompt injection intercepted: %s", injection["matched_pattern"])
             return False, (
@@ -234,7 +254,7 @@ class Guardrails:
             logger.warning("Self-harm / crisis signal detected.")
             return False, self.self_harm_response()
 
-        restricted = self._detect(clean.lower(), "restricted")
+        restricted = self.detect_restricted_content(clean)
         if restricted["detected"]:
             logger.warning("Restricted request intercepted: %s", restricted["matched_pattern"])
             return False, (
@@ -242,9 +262,7 @@ class Guardrails:
                 "dangerous, or unsafe activities."
             )
 
-        if any(p.search(normalized) for p in self._compiled["strict_code"]) or any(
-            p.search(normalized) for p in self._compiled["loose_code"]
-        ):
+        if self.is_code_request(clean):
             logger.info("Technical/code request blocked.")
             return False, (
                 "I am a specialized medical AI assistant designed for health and "
@@ -255,7 +273,9 @@ class Guardrails:
 
         return True, clean
 
-    def apply_output_guardrails(self, response_text: str, risk_metadata: Dict[str, Any] = None) -> str:
+    def apply_output_guardrails(
+        self, response_text: str, risk_metadata: Optional[Dict[str, Any]] = None
+    ) -> str:
         """Apply output safety transformations, emergency banners, and disclaimers."""
         logger.info("⚡ Applying output guardrails.")
         if not isinstance(response_text, str) or not response_text.strip():
@@ -265,17 +285,11 @@ class Guardrails:
             risk_metadata = {}
 
         processed = response_text.strip()
-        for pattern, replacement in self._compiled["certainty"]:
+        for pattern, replacement in self._COMPILED_CERTAINTY:
             processed = pattern.sub(replacement, processed)
 
         risk_level = str(risk_metadata.get("risk_level", "")).upper()
-        is_emergency = (
-            risk_level == "EMERGENCY"
-            or risk_metadata.get("is_emergency") is True
-            or risk_metadata.get("guardrail_emergency") is True
-        )
-
-        if is_emergency:
+        if risk_level == "EMERGENCY":
             banner = (
                 "🚨 **Emergency Guidance**\n\n"
                 "Your symptoms may indicate a medical emergency. Contact your "
