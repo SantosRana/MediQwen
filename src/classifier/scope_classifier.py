@@ -129,7 +129,7 @@ _GENERIC_FOOD_WORDS = frozenset({
     "meal", "meals", "snack", "snacks", "day", "night", "today",
 })
 _CONCRETE_NUTRITION_RE = compile_keyword_pattern(NUTRITION_KEYWORDS - _GENERIC_FOOD_WORDS)
-_MEDICAL_SUBJECT_RES = [re.compile(p, re.IGNORECASE) for p in MEDICAL_SUBJECT_PATTERNS]
+_MEDICAL_SUBJECT_RES = [p if isinstance(p, re.Pattern) else re.compile(p, re.IGNORECASE) for p in MEDICAL_SUBJECT_PATTERNS]
 
 # Explicit dietary/food-intake phrasing (excludes bare nutrient names like "vitamin B12").
 _DIETARY_INTENT_RE = re.compile(

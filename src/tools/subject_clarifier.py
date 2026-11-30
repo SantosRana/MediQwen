@@ -8,15 +8,25 @@ from typing import Any, List, Optional, Sequence, Tuple
 from config.settings import (
     AFFIRMATION_EXPRESSIONS,
     NEGATION_EXPRESSIONS,
+    NON_TOPIC_WORDS,
 )
 from tools.intent_resolver import extract_standalone_topic
 from tools.text_utils import (
+    GENERIC_CLINICAL_TERMS,
     GENERIC_QUALIFIERS,
     extract_candidate_terms,
     normalize_input_text,
+    scaffold_tokens,
 )
 
 logger = logging.getLogger("mediqwen_clarifier")
+
+_QUERY_ACTION_WORDS = frozenset({
+    "treated", "treating", "diagnosed", "diagnosing",
+    "caused", "causing", "prevented", "preventing",
+    "managed", "managing", "cured", "curing",
+    "relieved", "relieving", "tested", "testing",
+})
 
 
 def _core_tokens(term: str) -> str:
@@ -28,15 +38,51 @@ def _core_tokens(term: str) -> str:
     return " ".join(words) or term
 
 
+def _extract_fallback_topic(intent: Any) -> str:
+    """Extract residual content tokens when intent.subject and extract_standalone_topic() are empty."""
+    raw = (
+        getattr(intent, "clean_query", None)
+        or getattr(intent, "user_query", None)
+        or ""
+    )
+    residual = [
+        t for t in scaffold_tokens(raw)
+        if t not in NON_TOPIC_WORDS
+        and t not in GENERIC_CLINICAL_TERMS
+        and t not in _QUERY_ACTION_WORDS
+    ]
+    return " ".join(residual)
+
+
 def get_known_kb_conditions(vs: Any) -> List[str]:
-    """Return sorted condition/title terms cached alongside the vector store's BM25 index."""
+    """Return sorted, normalized condition/title terms cached alongside the vector store."""
     if vs is None or not hasattr(vs, "list_conditions"):
         return []
     try:
-        return vs.list_conditions()
+        terms: set[str] = set()
+        for raw in vs.list_conditions():
+            cleaned = str(raw or "").strip().lower()
+            if len(cleaned) >= 4 and cleaned not in NON_TOPIC_WORDS:
+                terms.add(cleaned)
+            terms.update(extract_candidate_terms(str(raw or "")))
+        return sorted(terms)
     except Exception as exc:
         logger.debug("Could not read KB condition list for typo check: %s", exc)
         return []
+
+
+def _match_candidates(
+    probe: str,
+    sorted_candidates: List[str],
+    cutoff: float,
+) -> List[str]:
+    """Return close candidate matches whose non-generic core also meets `cutoff`."""
+    probe_core = _core_tokens(probe)
+    raw_matches = difflib.get_close_matches(probe, sorted_candidates, n=3, cutoff=cutoff)
+    return [
+        m for m in raw_matches
+        if difflib.SequenceMatcher(None, probe_core, _core_tokens(m)).ratio() >= cutoff
+    ]
 
 
 def harvest_subject_suggestion(
@@ -52,6 +98,7 @@ def harvest_subject_suggestion(
     topic = (
         getattr(intent, "subject", None)
         or extract_standalone_topic(intent)
+        or _extract_fallback_topic(intent)
         or ""
     ).strip().lower()
     if not topic or len(topic) < 4:
@@ -68,12 +115,17 @@ def harvest_subject_suggestion(
     if not candidates:
         return None, False
 
-    topic_core = _core_tokens(topic)
-    raw_matches = difflib.get_close_matches(topic, sorted(candidates), n=3, cutoff=cutoff)
-    matches = [
-        m for m in raw_matches
-        if difflib.SequenceMatcher(None, topic_core, _core_tokens(m)).ratio() >= cutoff
-    ]
+    sorted_candidates = sorted(candidates)
+    matches = _match_candidates(topic, sorted_candidates, cutoff)
+
+    # Fallback: if a multi-word topic didn't match as a whole (e.g. "chronic hypertention"),
+    # check individual non-generic tokens of length >= 5.
+    if not matches and " " in topic:
+        for word in topic.split():
+            if len(word) >= 5 and word not in GENERIC_QUALIFIERS and word not in candidates:
+                matches = _match_candidates(word, sorted_candidates, cutoff)
+                if matches:
+                    break
 
     if len(matches) == 1:
         logger.info("💡 Typo candidate harvested: '%s' -> '%s'", topic, matches[0])

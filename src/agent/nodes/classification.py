@@ -15,9 +15,9 @@ from agent.nodes._shared import (
     match_medical_subject,
 )
 from agent.state import AgentState
+from classifier.risk_classifier import classify_risk_with_gate
+from classifier.scope_classifier import classify_scope_with_gate
 from config.settings import AFFIRMATION_EXPRESSIONS
-from src.classifier.risk_classifier import classify_risk_with_gate
-from src.classifier.scope_classifier import classify_scope_with_gate
 from tools.intent_resolver import (
     extract_standalone_topic,
     merge_clarification_query,
@@ -171,6 +171,7 @@ def classify_dialogue_scope(
                 "has_resolved_context": bool(existing_subject),
                 "requires_clarification": False,
                 "mentions_condition": False,
+                "has_identifiable_subject": False,
                 "mentions_active_subject": False,
             },
             True,
@@ -203,7 +204,7 @@ def resolve_clinical_subject(
 
     if scope == "NUTRITION":
         nutrition_subject = match_medical_subject(query_lower)
-        if not nutrition_subject and scope_result.get("mentions_condition"):
+        if not nutrition_subject and scope_result.get("has_identifiable_subject"):
             nutrition_subject = extract_dynamic_subject(query_lower)
 
         if nutrition_subject:

@@ -198,91 +198,106 @@ The intended behavior is to:
 - Encourage appropriate professional assessment and emergency care.
 
 ---
-
-## Project Structure
-
-```text
+```
 MediQwen/
 │
 ├── app/
-│   ├── api_server.py
-│   └── streamlit_interface.py
+│   ├── api_server.py                  # FastAPI endpoints for inference, health checks, and session handling
+│   └── streamlit_interface.py         # Local web UI for interactive text and image medical queries
 │
 ├── config/
-│   ├── __init__.py
-│   ├── settings.py
+│   ├── __init__.py                    # Exposes configuration constants at package level
+│   ├── settings.py                    # Central paths, model names, thresholds, keyword sets, and regexes
 │   └── skills/
-│       ├── casual_chat.md
-│       ├── clinical_triage.md
-│       ├── multimodal_triage.md
-│       └── evidence_synthesis.md
+│       ├── casual_chat.md             # Prompt instructions for non-clinical conversational replies
+│       ├── clinical_triage.md         # Prompt instructions for symptom assessment and care guidance
+│       ├── multimodal_triage.md       # Prompt instructions for image-assisted dermatology/visual triage
+│       └── evidence_synthesis.md      # Prompt instructions for grounded RAG answer synthesis
 │
-├── chroma_db/
+├── chroma_db/                         # Persistent ChromaDB vector store directory
 │
 ├── data/
-│   ├── knowledge_base/
-│   └── test_assets/
+│   ├── knowledge_base/                # Curated clinical and nutrition source documents
+│   └── test_assets/                   # Sample images and fixtures for multimodal testing
 │
 ├── src/
 │   ├── agent/
-│   │   ├── __init__.py
-│   │   ├── graph.py
-│   │   ├── nodes.py
-│   │   ├── state.py
-│   │   └── skills_loader.py
+│   │   ├── __init__.py                # Exports compiled LangGraph agent entrypoints
+│   │   ├── graph.py                   # Defines LangGraph state machine nodes and conditional routing edges
+│   │   ├── state.py                   # TypedDict schema for conversation state, risk, scope, and evidence
+│   │   ├── skills_loader.py           # Loads stage-specific Markdown skill prompts from config/skills/
+│   │   └── nodes/
+│   │       ├── __init__.py            # Re-exports graph node callables for graph assembly
+│   │       ├── _shared.py             # Lazy singletons for embeddings, classifiers, vector store, and LLM
+│   │       ├── classification.py      # Runs input guardrails, scope routing, and clinical risk triage
+│   │       ├── retrieval.py           # Executes local hybrid search, evidence validation, and web fallback
+│   │       └── generation.py          # Synthesizes grounded responses and applies output safety checks
+│   │
+│   ├── classifier/
+│   │   ├── __init__.py                # Exports risk and scope classifiers and public routing gates
+│   │   ├── base.py                    # Shared BGE prototype embedding, cosine scoring, and margin base class
+│   │   ├── risk_classifier.py         # Emergency rules + BGE semantic clinical risk triage
+│   │   └── scope_classifier.py        # Domain routing (MEDICAL/NUTRITION/CASUAL/OOS) + follow-up detection
 │   │
 │   ├── models/
-│   │   ├── __init__.py
-│   │   └── embeddings.py
+│   │   ├── __init__.py                # Exports embedding loaders and vector helpers
+│   │   └── embeddings.py              # Shared BAAI/bge-large-en-v1.5 loader and L2 normalization utility
 │   │
 │   ├── rag/
-│   │   ├── __init__.py
-│   │   ├── vector_store.py
-│   │   └── knowledge_base.py
+│   │   ├── __init__.py                # Exports RAG ingestion, storage, and validation interfaces
+│   │   ├── vector_store.py            # ChromaDB + BM25 hybrid retrieval with RRF, MMR, and condition cache
+│   │   ├── knowledge_base.py          # Parses and chunks raw medical documents into MedicalChunk records
+│   │   └── evidence_validator.py      # Verifies chunk subject/header coverage (SUFFICIENT/PARTIAL/INSUFFICIENT)
 │   │
 │   ├── safety/
-│   │   ├── __init__.py
-│   │   ├── guardrails.py
-│   │   ├── risk_classifier.py
-│   │   └── scope_classifier.py
+│   │   ├── __init__.py                # Exports input/output safety guardrail functions
+│   │   └── guardrails.py              # Regex/policy checks for prompt injection, self-harm, and unsafe advice
 │   │
 │   ├── tools/
-│   │   ├── __init__.py
-│   │   ├── helpers.py
-│   │   ├── web_scraper.py
-│   │   └── system_prompt.py
+│   │   ├── __init__.py                # Exports shared NLP, intent, clarification, and scraping helpers
+│   │   ├── text_utils.py              # NFKC normalization, stemming, tokenizers, keyword & host matchers
+│   │   ├── intent_resolver.py         # Extracts query intents/locations and builds local/web search queries
+│   │   ├── subject_clarifier.py       # Harvests fuzzy KB typo suggestions and classifies user confirmations
+│   │   └── web_scraper.py             # Whitelisted medical/nutrition web search and HTML-to-Markdown scraper
 │   │
 │   └── preprocessing/
-│       ├── __init__.py
-│       └── image_processor.py
+│       ├── __init__.py                # Exports image preprocessing utilities
+│       └── image_processor.py         # Validates, resizes, and encodes uploaded images for multimodal inference
 │
 ├── tests/
 │   ├── benchmark/
-│   │   ├── __init__.py
-│   │   └── evaluate_pipeline.py
+│   │   ├── __init__.py                # Benchmark package marker
+│   │   └── evaluate_pipeline.py       # End-to-end latency, grounding, and retrieval quality benchmark runner
 │   │
 │   ├── integration/
-│   │   ├── __init__.py
-│   │   └── test_graph.py
+│   │   ├── __init__.py                # Integration test package marker
+│   │   └── test_graph.py              # Full multi-turn LangGraph execution tests with mocked LLM/tools
 │   │
 │   └── unit/
-│       ├── __init__.py
-│       ├── test_api_server.py
-│       ├── test_guardrails.py
-│       ├── test_risk_classifier.py
-│       └── test_scope_classifier.py
+│       ├── __init__.py                # Unit test package marker
+│       ├── test_api_server.py         # FastAPI request validation, status codes, and payload schema tests
+│       ├── test_guardrails.py         # Input/output safety filter and obfuscation bypass tests
+│       ├── test_evidence_validation.py # Subject rank gating, header regex matching, and SUFFICIENT/PARTIAL logic
+│       ├── test_graph_routing.py      # Conditional edge routing across scope, risk, clarification, and fallback
+│       ├── test_typo_clarification.py # Fuzzy KB condition matching, ambiguity handling, and reply classification
+│       ├── test_intent_resolver.py    # Intent extraction, location formatting, pronoun merge, and web queries
+│       ├── test_text_utils.py         # Input normalization, stemming, phrase keyword matching, and host checks
+│       ├── test_vector_store.py       # Hybrid RRF/MMR fusion, BM25 subject gate, and list_conditions() sync
+│       └── test_web_scraper.py        # Post-redirect domain guard, Content-Type filtering, and section chunking
 │
 ├── notebooks/
-│   ├── 01_knowledge_base.ipynb
-│   ├── 02_agent_nodes_validation.ipynb
-│   ├── 03_scope_classifier.ipynb
-│   └── 04_quality_evaluation.ipynb
+│   ├── 01_knowledge_base.ipynb        # Knowledge base ingestion and chunking exploration
+│   ├── 02_agent_nodes_validation.ipynb # Interactive validation of LangGraph node transitions
+│   ├── 03_scope_classifier.ipynb      # Prototype tuning and confusion matrix for BGEScopeClassifier
+│   ├── 04_risk_classifier.ipynb       # Emergency rule and prototype evaluation for RiskClassifier
+│   └── 05_quality_evaluation.ipynb    # End-to-end response quality and grounding evaluation
 │
-├── Modelfile
-├── requirements.txt
-├── .env
-├── pyproject.toml
-└── README.md
+├── Modelfile                          # Ollama model definition and inference parameters
+├── requirements.txt                   # Pinned Python dependencies
+├── .env                               # Local environment variables and API/runtime overrides
+├── pyproject.toml                     # Build configuration, pytest paths, and linter settings
+└── README.md                          # Architecture overview, setup steps, and usage guide
+
 ```
 
 The test directory above reflects the test files currently documented in this project. Additional focused unit and integration tests for web scraping, query normalization, retrieval helpers, and multimodal processing are planned as part of the next testing phase.

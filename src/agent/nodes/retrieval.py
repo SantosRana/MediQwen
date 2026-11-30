@@ -29,7 +29,7 @@ from tools.intent_resolver import (
     resolve_search_domain,
 )
 from tools.subject_clarifier import harvest_subject_suggestion
-from tools.text_utils import _match_trusted_source, build_metadata
+from tools.text_utils import build_metadata, match_trusted_source
 
 
 def run_vector_search(state: AgentState) -> Dict[str, Any]:
@@ -229,7 +229,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
 
     urls = sorted(
         urls,
-        key=lambda u: _match_trusted_source(u)["score"],
+        key=lambda u: match_trusted_source(u)["score"],
         reverse=True,
     )
 
@@ -241,7 +241,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     seen_new_ids: set = set()
 
     for url in urls:
-        source_info = _match_trusted_source(url)
+        source_info = match_trusted_source(url)
         source_name = source_info["name"]
         trust_score = source_info["score"]
 

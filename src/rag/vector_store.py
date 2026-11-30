@@ -154,22 +154,28 @@ class MedicalVectorStore:
         ]
         return " ".join(str(value) for value in fields if value)
 
-    def _set_bm25(self, bm25, ids, tokens, subjects) -> None:
+    def _set_bm25(self, bm25, ids, tokens, subjects, conditions) -> None:
         """Publish a complete BM25 index in one step; readers snapshot under the same lock."""
         with self._bm25_lock:
             self.bm25: Optional[BM25Okapi] = bm25
             self.bm25_ids: List[str] = ids
             self.bm25_tokens: List[Set[str]] = tokens      # stemmed token set per chunk (overlap checks)
             self.bm25_subjects: List[Set[str]] = subjects  # non-generic tokens of condition/title per chunk
+            self.bm25_conditions: List[str] = sorted(conditions)     # unique condition/title strings
 
     def _reset_bm25(self) -> None:
-        self._set_bm25(None, [], [], [])
+        self._set_bm25(None, [], [], [], [])
 
     def _rebuild_bm25_index(self) -> None:
         """Serialized rebuild: each rebuild reads Chroma and publishes while holding the rebuild lock,
         so the last rebuild to finish always reflects every write that completed before it started."""
         with self._rebuild_lock:
             self._build_and_publish_bm25()
+            
+    def list_conditions(self) -> List[str]:
+        """Return sorted distinct condition/title strings cached from the vector store."""
+        with self._bm25_lock:
+            return list(self.bm25_conditions)
 
     def _build_and_publish_bm25(self) -> None:
         """
@@ -188,6 +194,7 @@ class MedicalVectorStore:
         ids: List[str] = []
         token_sets: List[Set[str]] = []
         subjects: List[Set[str]] = []
+        conditions: Set[str] = set()
         for cid, content, meta in zip(
             records.get("ids") or [], records.get("documents") or [], records.get("metadatas") or []
         ):
@@ -199,8 +206,12 @@ class MedicalVectorStore:
             subjects.append(
                 _content_tokens(" ".join(str(meta.get(f, "")) for f in _SUBJECT_FIELDS))
             )
+            for field in _SUBJECT_FIELDS:
+                val = str(meta.get(field) or "").strip().lower()
+                if val:
+                    conditions.add(val)
 
-        self._set_bm25(BM25Okapi(corpus) if any(corpus) else None, ids, token_sets, subjects)
+        self._set_bm25(BM25Okapi(corpus) if any(corpus) else None, ids, token_sets, subjects, tuple(conditions))
         logger.info("BM25 index rebuilt with %d documents.", len(ids))
 
     def _bm25_search(

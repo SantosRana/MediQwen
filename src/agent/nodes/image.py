@@ -194,6 +194,7 @@ Rules:
                 "image_validation_status": "non_medical",
                 "requires_retrieval": False,
                 "agent_response": non_medical_refusal,
+                "visual_extraction_latency_ms": round(latency_ms, 1),
             }
 
         # Case B: Uncertain Visual Finding
@@ -208,6 +209,7 @@ Rules:
                 "clinical_subject": state.get("clinical_subject"),
                 "image_validation_status": "uncertain",
                 "requires_retrieval": state.get("requires_retrieval", True),
+                "visual_extraction_latency_ms": round(latency_ms, 1),
             }
 
         # Case C: Confident Medical Finding
@@ -224,6 +226,7 @@ Rules:
             "clinical_subject": subject,
             "image_validation_status": "medical",
             "requires_retrieval": state.get("requires_retrieval", True),
+            "visual_extraction_latency_ms": round(latency_ms, 1),
         }
 
     except (
@@ -241,4 +244,5 @@ Rules:
             "clinical_subject": state.get("clinical_subject"),
             "image_validation_status": "uncertain",
             "requires_retrieval": state.get("requires_retrieval", True),
+            "visual_extraction_latency_ms": round(latency_ms, 1),
         }

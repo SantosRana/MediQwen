@@ -18,6 +18,7 @@ logger = logging.getLogger("mediqwen_evidence")
 
 SUFFICIENT, PARTIAL, INSUFFICIENT = "SUFFICIENT", "PARTIAL", "INSUFFICIENT"
 
+
 _OVERVIEW_RX = re.compile(
     r"\b(?:" + "|".join(
         re.escape(w) for w in (
@@ -32,6 +33,8 @@ _HEADER_RX = {**INTENT_HEADER_REGEX, "overview": _OVERVIEW_RX}
 
 _NORM_SPACE_RE = re.compile(r"[^a-z0-9]+")
 
+_NUTRITION_SCOPES = frozenset({"NUTRITION"})
+_CLINICAL_SCOPES = frozenset({"MEDICAL", "CLINICAL", "MULTIMODAL"})
 
 def _normalize_phrase(text: str) -> str:
     return _NORM_SPACE_RE.sub(" ", (text or "").lower()).strip()
@@ -44,6 +47,14 @@ def _phrase_in_body(topic: str, body: str) -> bool:
     norm_body = _normalize_phrase(body)
     return bool(re.search(rf"\b{re.escape(norm_topic)}\b", norm_body))
 
+def _nutrition_subject_match(want: set[str], named: set[str], body: set[str]) -> bool:
+    """Allow title-anchored descriptive coverage for nutrition topics."""
+    return bool(want & named) and want <= (named | body)
+
+
+def _medical_subject_match(want: set[str], named: set[str], body: set[str]) -> bool:
+    """Require title-anchored coverage for medical topics."""
+    return bool(want & named) and want <= (named | body)
 
 def validate_evidence(
     docs: Sequence[Any],
@@ -61,6 +72,7 @@ def validate_evidence(
     wanted = raw_wanted if explicit_intent else ["overview"]
     topic = intent.subject or extract_standalone_topic(intent) or ""
     want = content_tokens(topic)
+    scope = str(getattr(intent, "scope", "") or "").upper()
 
     items = []  # (doc, subject_rank, intents matched by section_header)
     for doc in docs:
@@ -71,14 +83,22 @@ def validate_evidence(
         named = content_tokens(f"{condition} {title}")
         body_text = getattr(doc, "page_content", "") or ""
 
-        if not want:
+        if not topic:
             rank = 1
+        elif not want:
+            rank = 0
         elif want <= named:
             rank = 2
         elif _phrase_in_body(topic, body_text):
             rank = 1
         else:
-            rank = 0
+            body = content_tokens(body_text)
+            if scope in _NUTRITION_SCOPES:
+                rank = int(_nutrition_subject_match(want, named, body))
+            elif scope in _CLINICAL_SCOPES:
+                rank = int(_medical_subject_match(want, named, body))
+            else:
+                rank = 0
 
         if rank:
             matched = {

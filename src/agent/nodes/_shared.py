@@ -9,6 +9,8 @@ import logging
 import re
 from typing import Optional
 
+from classifier.risk_classifier import RiskClassifier
+from classifier.scope_classifier import ScopeClassifier
 from config.settings import (
     DYNAMIC_SUBJECT_PATTERNS,
     EMBEDDING_MODEL,
@@ -18,8 +20,6 @@ from models.embeddings import get_shared_embeddings
 from preprocessing.image_processor import MedicalImageProcessor
 from rag.vector_store import MedicalVectorStore
 from safety.guardrails import Guardrails
-from src.classifier.risk_classifier import RiskClassifier
-from src.classifier.scope_classifier import BGEScopeClassifier
 from tools.intent_resolver import is_usable_subject
 from tools.web_scraper import MedicalWebScraper
 
@@ -42,8 +42,8 @@ def get_risk_classifier() -> RiskClassifier:
 
 
 @lru_cache(maxsize=1)
-def get_scope_classifier() -> BGEScopeClassifier:
-    return BGEScopeClassifier(embeddings=get_embeddings())
+def get_scope_classifier() -> ScopeClassifier:
+    return ScopeClassifier(embeddings=get_embeddings())
 
 
 @lru_cache(maxsize=1)

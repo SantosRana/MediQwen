@@ -298,7 +298,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         scope=scope,
     )
     has_retrieval_intent = bool(query_intent.intents) and bool(
-        clinical_subject or scope_result.get("mentions_condition")
+        clinical_subject or scope_result.get("has_identifiable_subject")
     )
 
     # =============================================================
