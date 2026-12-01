@@ -127,6 +127,9 @@ def validate_evidence(
 
     if explicit_intent:
         picked += [n for n in order if items[n][2] and n not in picked]
+        # Preserve subject-matched evidence when no requested intent has a matching section header.
+        if not picked:
+            picked = order[:keep]
     else:
         picked += [n for n in order if n not in picked]
 
@@ -139,10 +142,10 @@ def validate_evidence(
 
     if not kept:
         status, reason = PARTIAL, "no_evidence_for:" + ",".join(wanted)
-    elif not strong:
-        status, reason = PARTIAL, "subject_unverified"
     elif gaps:
         status, reason = PARTIAL, "no_evidence_for:" + ",".join(gaps)
+    elif not strong:
+        status, reason = PARTIAL, "subject_unverified"
     else:
         status, reason = SUFFICIENT, "ok"
 
