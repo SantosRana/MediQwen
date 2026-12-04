@@ -66,6 +66,7 @@ st.markdown("""
         text-transform: uppercase;
         margin-bottom: 6px;
     }
+    .risk-educational { background:#E0F2FE; color:#0369A1; }
     .risk-low { background:#E6F4EA; color:#1E7D34; }
     .risk-medium { background:#FFF4E0; color:#A3650F; }
     .risk-high { background:#FFE8D6; color:#B54708; }
@@ -92,11 +93,27 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-NO_CONTEXT_MARKER = "Conversational Skill Matrix"
+# Conversational state the backend needs back on the next turn (clarification + continuity).
+CONVERSATION_STATE_DEFAULTS = {
+    "clinical_subject": None,
+    "dialog_state": "chat",
+    "followup_pending": False,
+    "suggested_subject": None,   # "did you mean X?" candidate
+    "pending_query": None,       # query awaiting the user's confirmation / clarification
+    "ambiguous_subject": False,
+    "scope": None,               # previous turn scope (MEDICAL / NUTRITION / ...)
+    "risk_level": None,          # previous turn risk (history floor)
+}
+
+
+def reset_conversation_state() -> None:
+    for key, default in CONVERSATION_STATE_DEFAULTS.items():
+        st.session_state[key] = default
 
 
 # --- Backend Status Helper ---
-def check_backend_status():
+@st.cache_data(ttl=5, show_spinner=False)
+def check_backend_status() -> bool:
     try:
         res = requests.get(HEALTH_URL, timeout=2)
         return res.status_code == 200
@@ -104,37 +121,51 @@ def check_backend_status():
         return False
 
 
-def render_risk_and_sources(sources, risk_level, show_emergency_banner=False, is_medical=False, dialog_state="chat"):
-    """Shared renderer for risk badge + reference context expander."""
-    if NO_CONTEXT_MARKER in sources:
-        return
-        
+def render_risk_and_sources(
+    sources,
+    risk_level,
+    show_emergency_banner=False,
+    is_medical=False,
+    dialog_state="chat",
+    show_badge=True,
+):
+    """Shared renderer: emergency banner + risk badge (independent of sources) and the reference expander."""
+    sources = sources or []
+
     # Standardize string states
     normalized_dialog = str(dialog_state).lower().strip() if dialog_state else "chat"
     normalized_risk = str(risk_level).lower().strip() if risk_level else ""
 
-    # Do not show context expander if the turn was blocked by guardrails
-    if dialog_state == "blocked" or not sources or "System Safety Guardrail" in sources:
-        return
-    
-    # Emergency banners always take precedence
-    if show_emergency_banner and normalized_risk == "emergency":
+    # Emergency banners always take precedence and never depend on retrieved sources. Only show them for
+    # clinical or guardrail-blocked turns so a carried-over risk level is not repeated on casual replies.
+    if (
+        show_emergency_banner
+        and normalized_risk == "emergency"
+        and (is_medical or normalized_dialog == "blocked")
+    ):
         st.markdown(
             "<div class='emergency-banner'>🚨 CRITICAL EMERGENCY PATTERN DETECTED: "
             "Seek immediate, real-world emergency medical care.</div>",
             unsafe_allow_html=True,
         )
 
-    # Show risk badge if a valid risk level is present and it's a medical turn
+    # Show risk badge if a valid risk level is present and it's a medical/multimodal turn
     should_show_risk = (
-        is_medical 
-        and normalized_risk in {"low", "medium", "high", "emergency"}
+        show_badge
+        and is_medical
+        and normalized_risk in {"educational", "low", "medium", "high", "emergency"}
     )
 
     if should_show_risk:
-        st.markdown(f"<span class='risk-badge risk-{normalized_risk}'>{normalized_risk} risk</span>", unsafe_allow_html=True)
+        badge_label = "educational" if normalized_risk == "educational" else f"{normalized_risk} risk"
+        st.markdown(
+            f"<span class='risk-badge risk-{normalized_risk}'>{badge_label}</span>",
+            unsafe_allow_html=True,
+        )
 
-    if sources:
+    # Reference expander: only for real sources, never for guardrail-blocked turns
+    hide_sources = normalized_dialog == "blocked" or "System Safety Guardrail" in sources
+    if sources and not hide_sources:
         with st.expander("📄 Viewed Reference Context"):
             for src in sources:
                 st.write(f"- {src}")
@@ -150,15 +181,9 @@ if "recent_queries" not in st.session_state:
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
     
-# --- ADDED: Stateful Multi-Turn Tracking Variables ---
-if "clinical_subject" not in st.session_state:
-    st.session_state.clinical_subject = None
-
-if "dialog_state" not in st.session_state:
-    st.session_state.dialog_state = "chat"
-
-if "followup_pending" not in st.session_state:
-    st.session_state.followup_pending = False
+# --- Stateful Multi-Turn Tracking Variables ---
+for _key, _default in CONVERSATION_STATE_DEFAULTS.items():
+    st.session_state.setdefault(_key, _default)
 
 backend_online = check_backend_status()
 
@@ -209,13 +234,17 @@ with st.sidebar:
     if st.session_state.recent_queries:
         for idx, q in enumerate(reversed(st.session_state.recent_queries[-5:])):
             label = q if len(q) <= 28 else f"{q[:25]}..."
-            if st.button(f"🔍 {label}", key=f"recent_q_{idx}", use_container_width=True, help=q):
+            if st.button(
+                f"🔍 {label}",
+                key=f"recent_q_{idx}",
+                use_container_width=True,
+                disabled=not backend_online,
+                help=q,
+            ):
                 st.session_state.selected_recent = q
                 st.rerun()
     else:
         st.caption("No queries logged in this session yet.")
-
-    st.divider()
 
     with st.expander("ℹ️ System Architecture"):
         st.markdown(
@@ -227,7 +256,7 @@ with st.sidebar:
             * 🎯 **BGE Scope Classifier:** Cosine similarity gate classifying queries (`MEDICAL`, `NUTRITION`, `CASUAL`, `OUT_OF_SCOPE`).
 
             **2. Triage & Context Retrieval**
-            * 🚨 **Risk Assessor:** Tiered risk analysis (`LOW`, `MEDIUM`, `HIGH`, `EMERGENCY`).
+            * 🚨 **Risk Assessor:** Five-tier clinical risk analysis (`EDUCATIONAL`, `LOW`, `MEDIUM`, `HIGH`, `EMERGENCY`).
             * 📷 **Multimodal Engine:** RGB normalization and PNG Base64 buffer generation for visual analysis.
             * 📚 **Hybrid Vector RAG:** Local ChromaDB indexing with `BAAI/bge-large-en-v1.5` and cached web fallback.
 
@@ -270,7 +299,12 @@ if not st.session_state.messages:
 
     selected_chip = None
     with col1:
-        if st.button("🔬 Analyze uploaded rash image", use_container_width=True):
+        if st.button(
+            "🔬 Analyze uploaded rash image",
+            use_container_width=True,
+            disabled=uploaded_image is None,
+            help="Attach an image in the sidebar first.",
+        ):
             selected_chip = "Please analyze the attached image and describe the visual skin characteristics."
     with col2:
         if st.button("🥗 Heart-Healthy Diet Tips", use_container_width=True):
@@ -290,7 +324,14 @@ for msg in st.session_state.messages:
         sources = msg.get("sources", [])
 
         if msg["role"] == "assistant":
-            render_risk_and_sources(sources, msg.get("risk_level"))
+            render_risk_and_sources(
+                sources,
+                msg.get("risk_level"),
+                show_emergency_banner=True,
+                is_medical=msg.get("is_medical", False),
+                dialog_state=msg.get("dialog_state", "chat"),
+                show_badge=msg.get("show_badge", True),
+            )
 
         st.markdown(msg["content"])
 
@@ -308,7 +349,7 @@ chat_placeholder = "Ask a clinical question or describe symptoms..." if backend_
 user_query = st.chat_input(chat_placeholder, disabled=not backend_online) or recent_trigger
 
 if user_query:
-    start_time = time.time()
+    start_time = time.perf_counter()
 
     if not st.session_state.recent_queries or st.session_state.recent_queries[-1] != user_query:
         st.session_state.recent_queries.append(user_query)
@@ -322,9 +363,9 @@ if user_query:
     with st.chat_message("user"):
         st.markdown(user_query)
         if uploaded_image:
-            img_obj = Image.open(uploaded_image)
-            st.image(img_obj, caption="Attached Image", width=300)
-            user_msg["image"] = img_obj
+            img_bytes = uploaded_image.getvalue()
+            st.image(img_bytes, caption="Attached Image", width=300)
+            user_msg["image"] = img_bytes
 
     st.session_state.messages.append(user_msg)
 
@@ -334,12 +375,17 @@ if user_query:
         with st.spinner("MediQwen is analyzing clinical parameters and vision embeddings..."):
             try:
                 form_data = {
-                "user_query": user_query,
-                "is_online": str(online_toggle),
-                "clinical_subject": st.session_state.clinical_subject or "",
-                "dialog_state": st.session_state.dialog_state,
-                "followup_pending": str(st.session_state.followup_pending),
-            }
+                    "user_query": user_query,
+                    "is_online": str(online_toggle),
+                    "clinical_subject": st.session_state.clinical_subject or "",
+                    "suggested_subject": st.session_state.suggested_subject or "",
+                    "pending_query": st.session_state.pending_query or "",
+                    "ambiguous_subject": str(st.session_state.ambiguous_subject),
+                    "dialog_state": st.session_state.dialog_state,
+                    "followup_pending": str(st.session_state.followup_pending),
+                    "scope": st.session_state.scope or "",
+                    "risk_level": st.session_state.risk_level or "",
+                }
 
                 files = None
                 if uploaded_image:
@@ -348,30 +394,41 @@ if user_query:
                         "image_file": (uploaded_image.name, uploaded_image.getvalue(), uploaded_image.type)
                     }
 
-                # 🎯 Increased timeout to 300s to match backend limit
-                res = requests.post(BACKEND_URL, data=form_data, files=files, timeout=300)
-                elapsed_time = round(time.time() - start_time, 2)
+                # Generation can take minutes on CPU; the backend's Ollama call allows up to 600 s.
+                res = requests.post(BACKEND_URL, data=form_data, files=files, timeout=650)
+                elapsed_time = round(time.perf_counter() - start_time, 2)
 
                 if res.status_code == 200:
                     data = res.json()
                     final_answer = data.get("agent_response", "")
                     sources_found = data.get("context_sources", [])
-                    risk_level = data.get("risk_level", "low")
-                    scope = data.get("scope", "MEDICAL")
-                    is_medical = scope in ["MEDICAL", "NUTRITION", "MULTIMODAL"]
-                    
-                    # Persist updated state returned by backend ---
+                    risk_level = data.get("risk_level")
+                    scope = data.get("scope") or ""
+                    dialog_state_out = data.get("dialog_state", "chat")
+                    is_medical = (
+                        scope in {"MEDICAL", "NUTRITION", "MULTIMODAL"}
+                        or dialog_state_out in {"clinical", "multimodal_triage"}
+                    )
+                    show_badge = bool(data.get("risk_badge", True))
+
+                    # Persist EVERY field the backend needs next turn (clarification + continuity state)
                     st.session_state.clinical_subject = data.get("clinical_subject")
-                    st.session_state.dialog_state = data.get("dialog_state", "chat")
-                    st.session_state.followup_pending = data.get("followup_pending", False)
+                    st.session_state.dialog_state = dialog_state_out
+                    st.session_state.followup_pending = bool(data.get("followup_pending", False))
+                    st.session_state.suggested_subject = data.get("suggested_subject")
+                    st.session_state.pending_query = data.get("pending_query")
+                    st.session_state.ambiguous_subject = bool(data.get("ambiguous_subject", False))
+                    st.session_state.scope = scope or None
+                    st.session_state.risk_level = risk_level
 
                     render_risk_and_sources(
-                    sources=sources_found,
-                    risk_level=risk_level,
-                    show_emergency_banner=True,
-                    is_medical=is_medical,  # Pass true if medical/multimodal
-                    dialog_state=st.session_state.dialog_state
-                     )
+                        sources=sources_found,
+                        risk_level=risk_level,
+                        show_emergency_banner=True,
+                        is_medical=is_medical,
+                        dialog_state=st.session_state.dialog_state,
+                        show_badge=show_badge,
+                    )
                     response_placeholder.markdown(final_answer)
 
                     st.session_state.messages.append({
@@ -379,12 +436,16 @@ if user_query:
                         "content": final_answer,
                         "sources": sources_found,
                         "risk_level": risk_level,
+                        "is_medical": is_medical,
+                        "dialog_state": st.session_state.dialog_state,
+                        "show_badge": show_badge,
                         "timestamp": datetime.now().strftime("%H:%M"),
-                        "latency": elapsed_time
+                        "latency": elapsed_time,
                     })
 
                     if uploaded_image:
                         st.session_state.uploader_key += 1
+                        st.rerun()
 
                 else:
                     st.error(f"Backend Server Error: {res.text}")
@@ -399,8 +460,5 @@ with col_clear:
         st.session_state.messages = []
         st.session_state.recent_queries = []
         st.session_state.uploader_key += 1
-        # Clear conversational memory ---
-        st.session_state.clinical_subject = None
-        st.session_state.dialog_state = "chat"
-        st.session_state.followup_pending = False
+        reset_conversation_state()
         st.rerun()

@@ -2,318 +2,368 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/LangGraph-Agentic%20FSM-orange.svg)](https://github.com/langchain-ai/langgraph)
-[![Ollama](https://img.shields.io/badge/Ollama-Local%20Inference-black.svg)](https://ollama.ai/)
+[![Ollama](https://img.shields.io/badge/Ollama-Local%20Inference-black.svg)](https://ollama.com/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-Interactive%20UI-FF4B4B.svg)](https://streamlit.io/)
+
+MediQwen is a **privacy-first, edge-oriented clinical AI research prototype** powered by **Qwen 3.5**, **Ollama**, and **LangGraph**. It accepts text and clinical images, applies safety and risk checks, and can retrieve supporting information from a local medical knowledge base.
+
+> **Project status:** Research and educational prototype and not a medical device. It does not diagnose conditions or replace qualified medical professionals.
 
 ---
 
 ## Overview
 
-**MediQwen** is an **offline, privacy-first multimodal clinical assistant** powered by **Qwen 3.5** and built using **LangGraph's Finite State Machine (FSM)** architecture.
+Access to qualified healthcare professionals, diagnostic resources, and reliable internet connectivity can be limited in remote and low-resource regions, including rural Himalayan communities in Nepal. MediQwen **could help address some access and information gaps** by bringing locally executed AI-assisted triage and clinical information support to edge hardware.
 
-In remote, mountainous, and low-resource regions—such as rural communities in Nepal and other parts of the Himalayas—access to qualified healthcare professionals, diagnostic resources, and internet connectivity can be severely limited. MediQwen could help address these challenges by running 100% locally on edge hardware with zero internet dependency, providing evidence-grounded triage, multimodal clinical image analysis, and medical guidance to off-grid health centers, community health workers, and field assistants.
+The core language-model inference runs locally through Ollama. The workflow combines deterministic state transitions, text-and-image handling, BGE-based scope classification for text-only requests, risk assessment, retrieval-augmented generation (RAG), and safety guardrails.
 
-Unlike conventional chatbot pipelines, MediQwen combines deterministic state transitions, multimodal reasoning, BGE-embedding scope classification, hybrid retrieval, and multi-layer safety guardrails to support more reliable, evidence-grounded medical responses. Core LLM inference runs locally through Ollama; optional online mode can use trusted web retrieval when local knowledge is insufficient.
+MediQwen supports two operating modes:
 
-> **Offline mode is designed so patient images, prompts, and medical information remain on the local machine. Online mode may access whitelisted medical web sources for retrieval fallback, so it should be used only when that external access is acceptable.**
+- **Offline mode:** Uses the local model and local knowledge base. No web search is attempted. If relevant local evidence is unavailable, the system should communicate that limitation rather than invent supporting information.
+- **Online mode:** Can use configured, allowlisted web sources as a retrieval fallback when local evidence is insufficient. Search queries and page requests are sent to external services, so online mode should be used only when that external access is acceptable.
 
----
+The project is designed to keep patient prompts and images within the local inference pipeline. This does not mean every operation in online mode is fully local: online retrieval necessarily involves external network requests.
 
-# ✨ Features
+## Features
 
-- 🔒 **100% Local Inference**
-  - Runs entirely through Ollama with no cloud dependencies; all patient data remains strictly on the local device.
+- 🔒 **Local LLM inference:** Runs Qwen 3.5 through Ollama eliminating dependency on hosted LLM APIs.
+- 🧠 **LangGraph finite-state workflow:**  Uses explicit routing and stateful dialogue handling for multi-turn conversations.
+- 📚 **Hybrid Local RAG:** Combines BAAI/bge-large-en-v1.5 embeddings, ChromaDB, and BM25-based retrieval with Reciprocal Rank Fusion (RRF) to retrieve relevant evidence from a locally stored medical knowledge base.
+- 📷 **Text-and-image clinical input:**  Processes clinical images through normalization, aspect-ratio-preserving resizing, and PNG/Base64 preparation for the local vision-language model.
+- 🎯 **Semantic Scope Classification:**  Uses BGE embedding similarity and contextual follow-up handling to classify requests into MEDICAL, NUTRITION, CASUAL, and OUT_OF_SCOPE categories.
+- 🚨 **Semantic Risk Classification:**  Reuses the BGE embedding model to classify clinical queries across five risk levels: EMERGENCY, HIGH, MEDIUM, LOW, and EDUCATIONAL.
+-  🔤 **Fuzzy typo clarification:**  Matches misspelled clinical or nutrition terms against indexed knowledge-base conditions and confirms user intent before running retrieval or generation.
+- 🌐 **Optional trusted web fallback:**  In online mode, searches configured medical or nutrition sources when local retrieval is insufficient.
+-✅ **Evidence Validation:**  Checks retrieved passages for relevance and sufficient supporting evidence before generation, helping reduce unsupported responses.
+- 🧩 **Stage-specific Markdown skills:**  Dynamically loads modular prompt instructions to govern tone, triage structure, and grounding rules.
+- ⚡ **Local Web-content caching:**  Stores eligible retrieved web content locally to reduce repeated retrieval work.
+- 🛡️ **Layered Safety Arthictecture:**  Applies input guardrails, clinical risk classification, emergency escalation, and controlled refusal paths.
+- 📊 **Streamlit interface and FastAPI backend:**  Provides an interactive dashboard and an API server.
+- 🧪 **Evaluation and regression tooling:**  Includes unit and graph integration tests, classifier evaluation notebooks, error analysis, regression testing, and a LangSmith-connected benchmark workflow.
 
-- 🧠 **Finite State Machine Agent**
-  - Built with LangGraph for deterministic execution, stateful conversation routing, multi-turn anaphora resolution, and transparent debugging.
-
-- 🎯 **BGE Scope Classifier & Decision Gate**
-  - Features high-confidence boundary gating and anaphoric context overrides to cleanly categorize queries into `MEDICAL`, `NUTRITION`, `CASUAL`, or `OUT_OF_SCOPE`.
-
-- 📷 **Multimodal Clinical Vision**
-  - Supports clinical image understanding with adaptive normalization, aspect-ratio resizing, and PNG Base64 buffer conversion.
-
-- 📚 **Hybrid Retrieval-Augmented Generation**
-  - Uses `BAAI/bge-large-en-v1.5` embeddings loaded via `src/models/embeddings.py` with a local ChromaDB vector store, score-thresholded diversity retrieval, and trusted web fallback when online.
-
-- 📝 **Optimized Knowledge Pipeline** 
-  - Converts raw medical documents into structured Markdown with hierarchical sectioning for high-precision semantic indexing.
-
-- ⚡ **Intelligent Web Cache**
-  - Caches whitelisted, trusted medical content (NHS, WHO, Mayo Clinic, Healthline) locally, drastically reducing repeated retrieval latency.
-
-- 🛡️ **Hardened Safety Guardrails**
-  - Layer 1 pre-compiled regex guards intercept prompt injections, system prompt leak attempts, self-harm, and technical code/programming requests before reaching the LLM.
-  - Layer 2 risk classifier identifies medical risk tiers (`EMERGENCY`, `HIGH`, `MEDIUM`, `LOW`) and handles multi-turn worsening escalations.
-
-- 📊 **Interactive Streamlit Dashboard**
-  - Modern user interface featuring chat history, image previews, latency profiling, backend status indicators, and session management.
-
-- 🧪 **Production Benchmark Harness**
-  - Comprehensive 10-scenario regression evaluation matrix integrated with LangSmith, featuring strict rule evaluators and latency SLAs.
 
 ---
 
-# 🏗 System Architecture
+## System Architecture
 
 ```mermaid
-
 flowchart TD
-    A[User Input] --> B[Guardrails]
-    
-    B -->|Unsafe| R[Safe Refusal]
-    B -->|Text Query| D[Scope Classifier]
-    B -->|Image Attached| E[Multimodal Processor]
+    A[User text and/or image] --> B[Input guardrails]
 
-    D -->|Out of Scope| R
-    D -->|Casual| G[Qwen Generator]
-    D -->|Medical / Nutrition| F[Risk Classifier]
+    B -->|Blocked| R[Safe refusal]
+    B -->|Text only| D[Dialogue manager and scope classifier]
+    B -->|Image attached| E[Multimodal processing]
+
+    D -->|Out of scope| R
+    D -->|Casual| G[Local Qwen generator]
+    D -->|Medical or nutrition| F[Risk assessment]
 
     E --> F
-
-    F --> H{Retrieval Needed?}
+    F --> H{Retrieval required?}
 
     H -->|No| G
-    H -->|Yes, Image| I[Extract Visual Subject]
-    H -->|Yes, Text| J[Local Knowledge Base]
+    H -->|Yes| I[Retrieval query preparation]
 
-    I --> J
-
-    J -->|Evidence Found| G
-    J -->|Missing, Online| K[Trusted Web Search]
-    J -->|Missing, Offline| L[Offline Fallback]
+    I --> J[Local ChromaDB knowledge base]
+    J -->|Relevant evidence| G
+    J -->|Insufficient evidence, online| K[Allowlisted web fallback]
+    J -->|Insufficient evidence, offline| L[Offline limitation response]
 
     K --> G
-
-    G --> M[Final Response]
+    G --> M[Final response]
     R --> M
     L --> M
-
-    classDef safety fill:#fde8e8,stroke:#d9534f,color:#222
-    classDef process fill:#e8f0fe,stroke:#4285f4,color:#222
-    classDef output fill:#e6f4ea,stroke:#34a853,color:#222
-
-    class B,R safety
-    class D,E,F,H,I,J,K process
-    class G,L,M output
-
 ```
 
----
-
-# 🔄 Processing Pipeline
-
-## 1. Dialogue Manager FSM & Safety Check
-
-Every user message first passes through the Dialogue Manager. Shared guardrails validate the input before the workflow branches:
-
-- **Unsafe or blocked input:** route to the safe-refusal path without retrieval or normal generation.
-- **Image provided:** enter the multimodal triage branch. This branch uses configured clinical-information intent checks and does not run the text-only BGE scope classifier.
-- **Text only:** continue to BGE scope classification and dialogue-context resolution.
-
-This separation keeps image interpretation on a dedicated path while text-only requests use semantic scope classification. Emergency handling must remain a priority and must not depend on successful visual extraction or retrieval.
-
+Emergency handling is a priority and should not depend on successful image interpretation or successful retrieval. Emergency guidance can be included alongside relevant retrieved information; retrieval failure must not suppress the emergency message.
 
 ---
 
-## 2. BGE Scope Classification & Decision Gate
+## ⚙️ Processing Pipeline
 
-For safe **text-only** requests, the `BGEScopeClassifier` calculates cosine similarity against prototype intent vectors and resolves the result using dialogue context:
+### 1. Dialogue Management and Input Safety
 
-- **Scope labels:** `MEDICAL`, `NUTRITION`, `CASUAL`, or `OUT_OF_SCOPE`.
-- **Context resolution:** ambiguous follow-up questions can use an active `clinical_subject` to resolve references such as *"How can we treat it?"*.
-- **Technical intercept:** technical or code requests should override stale clinical context.
+Every request first passes through shared input guardrails and the dialogue manager, which determine whether and how the request should proceed.
 
-Image-containing requests follow the dedicated multimodal branch instead of passing through this BGE scope-classification step. The shared guardrails still run first.
+- **Input Safety:** Blocked or unsafe requests follow a controlled refusal path.
+- **Text-Only Routing:** Safe text requests proceed through scope classification, typo clarification, and dialogue-context resolution.
+- **Multimodal Routing:** Requests containing an image enter the dedicated image-processing branch.
+- **Context Continuity:** Relevant follow-up questions retain the active `clinical_subject` to maintain conversational context.
+- **Context Reset:** New, unrelated requests clear stale clinical context to prevent information from previous topics from affecting subsequent interactions.
+
+### 2. BGE Scope Classification and Typo Clarification
+
+For safe text-only requests, `BGEScopeClassifier` (`src/classifier/scope_classifier.py`) encodes the query using `BAAI/bge-large-en-v1.5` and compares it against predefined intent prototypes. A contextual gating layer (`classify_scope_with_gate`) then determines the final routing decision.
+
+The classifier supports four scope categories:
+
+- `MEDICAL`
+- `NUTRITION`
+- `CASUAL`
+- `OUT_OF_SCOPE`
+
+Before retrieval or generation, the gating layer also handles:
+
+- **Typo and Ambiguity Clarification:** Detects potentially misspelled medical or nutrition terms and ambiguous inputs, asking for clarification before proceeding with knowledge-base retrieval or response generation.
+- **Context Continuity:** Resolves relevant follow-up questions using the active clinical subject while ensuring explicit technical, casual, or out-of-scope requests take precedence over stale clinical context.
+
+Image-containing requests follow the dedicated multimodal branch rather than this text-only BGE scope classification step.
+
+### 3. BGE Clinical Risk Assessment
+
+The clinical risk classifier (`src/classifier/risk_classifier.py`) reuses the same `BAAI/bge-large-en-v1.5` embedding model to assess clinical queries across five risk levels:
+
+| Example request | Illustrative risk level |
+|---|---|
+| "How does insulin regulate blood glucose?" | `EDUCATIONAL` |
+| "He has a small wound." | `LOW` |
+| "I have a rash." | `MEDIUM` |
+| "My rash is spreading rapidly with a fever." | `HIGH` |
+| "I have crushing chest pain." | `EMERGENCY` |
+
+- **Emergency Escalation:** `EMERGENCY` classifications immediately activate emergency guidance, which remains available even if visual processing or evidence retrieval fails.
+- **Risk-Based Response Handling:** `HIGH`, `MEDIUM`, `LOW`, and `EDUCATIONAL` classifications determine the level of caution, escalation prompts, and response framing used during generation.
+
+### 4. Multimodal Processing
+
+When an image is attached, the multimodal branch prepares it for local vision-language inference.
+
+- **Image Normalization:** Normalizes and resizes images while preserving their original aspect ratios.
+- **Payload Preparation:** Converts processed images into PNG/Base64 payloads for the local vision-language model.
+- **Visual Subject Extraction:** When a clinical follow-up requires retrieval, tentative visual labels help establish a subject for formulating the retrieval query.
+- **Visual Uncertainty Handling:** Treats extracted visual labels as retrieval aids rather than confirmed diagnoses.
+- **Fallback Handling:** If visual extraction is uncertain or fails, avoids inventing a subject and uses the original user query where appropriate.
+- **Direct Visual Generation:** When retrieval is unnecessary, proceeds to cautious image-based observation generation.
+
+### 5. Retrieval-Augmented Generation (RAG)
+
+MediQwen uses a local, privacy-first Retrieval-Augmented Generation (RAG) pipeline to support clinical responses with relevant information from a curated medical knowledge base.
+
+The retrieval architecture combines dense semantic search using BGE embeddings with BM25 lexical search, followed by Reciprocal Rank Fusion (RRF) and Maximal Marginal Relevance (MMR) to combine and diversify retrieved passages.
+
+The pipeline consists of two main stages: **offline knowledge-base preparation and indexing** and **runtime hybrid retrieval**.
+
+#### 5.1 Knowledge-Base Preparation and Indexing
+
+Medical reference documents are processed and indexed before runtime:
+
+1. **Document Preparation:** Medical references are normalized into clean Markdown while preserving section hierarchies and heading context.
+2. **Semantic Chunking:** Documents are divided into focused passages with unique SHA-256 identifiers, contextual headers, and descriptive metadata.
+3. **Embedding Generation:** `BAAI/bge-large-en-v1.5` generates 1024-dimensional embeddings locally, using automatic hardware acceleration (`auto` device selection).
+4. **Persistent Storage:** Text chunks, embeddings, and source metadata are stored in ChromaDB's local `medical_kb` collection.
+
+#### 5.2 Context-Aware Query Resolution
+
+MediQwen centralizes query preparation through a dedicated `QueryIntent` engine (`src/tools/helpers.py`).
+
+- **Subject Tracking:** Resolves context-dependent follow-up questions using the active `clinical_subject` (e.g., *"How is it treated at home?"* → `"urticaria treatment"`).
+- **Visual Alignment:** Uses tentative subjects extracted during multimodal processing to establish the initial `clinical_subject` for subsequent clinical retrieval.
+- **Scope Filtering:** Clears query intent for non-medical and out-of-scope requests, preventing stale context from influencing subsequent retrieval.
+
+#### 5.3 Hybrid Retrieval: BGE + BM25 + RRF + MMR
+
+The `MedicalVectorStore.hybrid_search()` method implements a multi-stage retrieval strategy:
+
+1. **Dense Semantic Search (BGE + ChromaDB):** Retrieves semantically relevant candidates using normalized query embeddings. Candidate retrieval uses an adaptive pool size ($\max(k \times 4, 20)$) and a distance threshold ($d \leq 0.65$), where lower distances indicate greater similarity.
+2. **Lexical Search (BM25):** Searches an in-memory BM25 index built from the persistent ChromaDB collection to capture exact clinical terminology. A subject-matching gate checks candidate chunk titles and condition metadata to reduce irrelevant matches.
+3. **Reciprocal Rank Fusion (RRF):** Combines dense and lexical rankings using reciprocal rank scores (`rrf_k = 60`), avoiding direct comparisons between incompatible vector distances and BM25 scores.
+4. **Maximal Marginal Relevance (MMR):** Re-ranks fused candidates using embedding similarity (`lambda_mult = 0.7`) to reduce redundant passages while improving evidence diversity.
+
+The final retrieval payload contains the top candidate passages (`k=3` by default), along with source metadata such as vector distance, BM25 score, RRF rank, and chunk identifiers.
+
+#### 5.4 Local Retrieval Miss Handling and Emergency Override
+
+When local retrieval returns no candidates that satisfy the configured distance threshold, MediQwen determines the next step based on runtime mode and clinical risk level.
+
+- **Online Mode:** Routes the request to the trusted web fallback stage (Section 6) before evidence validation.
+- **Offline Mode:** Disables external searches and routes the request to a controlled limitation or refusal response, informing the user that relevant offline references are unavailable.
+- **Emergency Override:** Acute `EMERGENCY` classifications (e.g., stroke indicators or anaphylaxis) activate emergency guidance independently of retrieval success, ensuring that missing evidence does not suppress critical safety instructions.
+
+#### 5.5 Why This Architecture Matters
+
+- **Offline-First Resilience:** Local BGE embeddings, persistent ChromaDB storage, and in-memory BM25 search support retrieval without cloud dependencies.
+- **Shared Encoder Efficiency:** Reusing `BAAI/bge-large-en-v1.5` across scope classification, risk classification, and dense retrieval avoids maintaining separate embedding models.
+- **Complementary Retrieval:** Dense search captures semantic meaning, while BM25 improves matching of exact clinical terms and medication names.
+- **Rank Fusion and Diversification:** RRF combines different retrieval rankings, while MMR reduces redundant passages in the final context.
+- **Stateful Context Management:** Centralized `QueryIntent` handling keeps follow-up questions and image-assisted retrieval aligned with the active clinical subject.
+- **Source Traceability:** Retrieved passages retain source information and metadata, including organization and trust scores, to support evidence attribution.
+
+> **Disclaimer:** MediQwen is a research and educational prototype, not a diagnostic system or production-ready medical device. Retrieval can improve access to supporting medical references but does not guarantee clinical accuracy or replace professional medical evaluation.
+
+### 6. Optional Web Fallback and Caching
+
+When local retrieval does not provide sufficient relevant evidence, MediQwen can optionally use trusted web sources in online mode.
+
+- **Online Retrieval:** `MedicalWebScraper` performs isolated, per-domain searches across configured clinical (`nhs.uk`, `who.int`, `mayoclinic.org`) and nutrition (`healthline.com`, `hsph.harvard.edu`, `webmd.com`) sources. It validates redirected URLs and HTML content before preparing the retrieved information as runtime Markdown context.
+- **Offline Handling:** No external web searches are performed. If local evidence is insufficient, MediQwen returns a controlled limitation or fallback response.
+- **Local Web Caching:** Eligible retrieved content is cleaned, structured, filtered, and cached locally to reduce repeated searches and retrieval overhead.
+
+Allowlisting helps restrict retrieval to selected sources but does not guarantee that every page is accurate, current, accessible, or appropriate for a particular clinical question. Retrieved content still undergoes evidence validation before generation.
+
+### 7. Evidence Validation
+
+Before retrieved context reaches the language model, passages from either local hybrid search or the web fallback pass through an evidence validation stage.
+
+- **Relevance Assessment:** Evaluates passage relevance, ranking, and alignment with the resolved clinical query.
+- **Evidence Filtering:** Filters out weak, unrelated, or insufficiently supported passages before generation.
+- **Insufficient Evidence Handling:** Routes requests to a controlled limitation or refusal response when retrieved passages do not meet the required evidence threshold, helping prevent unsupported clinical claims.
+
+### 8. Stage-Specific Skill Selection and Response Generation
+
+The generation node (`src/agent/nodes/generation.py`) uses `src/agent/skills_loader.py` to load the appropriate Markdown skill from `config/skills/` based on the active route and risk level.
+
+The selected skill guides local Qwen 3.5 (via Ollama) in generating responses using the resolved query, validated evidence, risk metadata, and image payload (if present).
+
+Generated responses then pass through output safety guardrails (`src/safety/guardrails.py`) to help ensure they:
+
+- Remain grounded in validated evidence.
+- Communicate uncertainty and avoid unsupported diagnoses.
+- Preserve emergency guidance.
+- Clearly state when supporting evidence is unavailable.
+- Encourage appropriate professional assessment and emergency care.
 
 ---
-
-## 3. Clinical Risk Assessment
-
-The risk classifier assigns risk levels such as `EMERGENCY`, `HIGH`, `MEDIUM`, and `LOW`.
-
-- Informational Query ("What is a rash?")         ──► LOW Risk
-- Active Self-Report ("I have a rash")            ──► MEDIUM Risk
-- Worsening Modifier ("My rash is spreading")     ──► HIGH Risk
-- Emergency Signature ("Crushing chest pain")     ──► EMERGENCY Risk
-
-Emergency-risk cases automatically prepend emergency guidance to the generated response.
-
----
-
-## 4. Multimodal Processing
-
-When an image is provided, the request follows the multimodal branch after the shared guardrail check.
-
-- Normalize and resize the image while preserving its aspect ratio.
-- Prepare a PNG/Base64 payload for the local vision-language model.
-- If the user asks for clinical guidance that requires retrieval, run the **Visual Subject Extractor** before retrieval.
-- The extractor produces a *tentative* short description of a visible finding and a confidence level; it must not present an image-based diagnosis as confirmed.
-- If extraction is uncertain or fails, the system should not invent a subject. Retrieval should fall back to the original user query where appropriate.
-- If the image request does not require retrieval, route directly to response generation for cautious visual observations.
-
-The visual subject is a retrieval aid, not a diagnosis. The final response should communicate uncertainty and recommend professional assessment when appropriate.
-
----
-
-## 5. Retrieval-Augmented Generation (RAG)
-
-The system searches its local medical knowledge base before using online resources.
-
-1. Medical documents are converted into structured Markdown for better semantic chunking
-2. Uses BAAI/bge-large-en-v1.5 embeddings with a local ChromaDB vector database
-3. Retrieves the most relevant context while filtering out low-quality matches
-For image-based clinical guidance, visual subject extraction runs before retrieval so the search can be more specific. If no reliable subject is extracted, the original user query remains the fallback rather than an invented label.
-
----
-
-## 6. Intelligent Web Fallback
-
-When local retrieval does not provide sufficient relevant evidence:
-
-- **Online mode:** MediQwen may search configured trusted medical sources, such as NHS, WHO, or Mayo Clinic, subject to the project's source allowlist.
-- **Offline mode:** no web search is attempted. If the local knowledge base is insufficient, the system returns an explicit fallback message rather than fabricating evidence.
-- Retrieved online content may be cleaned and cached locally for later use.
-
-Online retrieval can involve sending a search request to an external source. Use online mode only when that external access is acceptable.
-
----
-## 7. Response Generation
-
-The final response combines the user's query, clinical images (if provided), retrieved medical knowledge, and risk assessment.
-
-- Grounds responses in retrieved evidence to reduce hallucinations
-- Presents findings with appropriate clinical uncertainty
-- Encourages users to seek professional medical care when appropriate
-
----
-
-# 📂 Project Structure
-
-```text
+```
 MediQwen/
 │
 ├── app/
-│   ├── api_server.py                 # FastAPI REST server application
-│   └── streamlit_interface.py        # Streamlit interactive dashboard UI
+│   ├── api_server.py                   # FastAPI endpoints for inference, health checks, and session handling
+│   └── streamlit_interface.py          # Local web UI for interactive text and image medical queries
 │
-├── config/      
-│   ├── __init__.py                   # Config package initializer
-│   ├── settings.py                   # System hyperparameters & thresholds
-│   └── skills/                       # Clinical persona & specialized skill directives
-│       ├── casual_chat.md     
-│       ├── clinical_triage.md      
-│       ├── multimodal_triage.md      
-│       └── evidence_synthesis.md     
+├── config/
+│   ├── __init__.py                     # Exposes configuration constants at package level
+│   ├── settings.py                     # Central paths, model names, thresholds, keyword sets, and regexes
+│   └── skills/
+│       ├── casual_chat.md              # Prompt instructions for non-clinical conversational replies
+│       ├── clinical_triage.md          # Prompt instructions for symptom assessment and care guidance
+│       ├── multimodal_triage.md        # Prompt instructions for image-assisted dermatology/visual triage
+│       └── evidence_synthesis.md       # Prompt instructions for grounded RAG answer synthesis
 │
-├── chroma_db/                        # Persistent ChromaDB vector database
+├── chroma_db/                          # Persistent ChromaDB vector store directory (populated by Notebook 1)
 │
 ├── data/
-│   ├── knowledge_base/               # Medical Markdown source documents
-│   └── test_assets/                  # Clinical vision test images (e.g., hives.jpg)
+│   ├── knowledge_base/                 # Curated clinical and nutrition source documents
+│   └── test_assets/                    # Sample images and fixtures for multimodal testing
 │
 ├── src/
 │   ├── agent/
-│   │   ├── __init__.py               # Agent package initializer
-│   │   ├── graph.py                  # LangGraph FSM workflow compilation & switchboard routing
-│   │   ├── nodes.py                  # Graph execution nodes (triage, RAG, refusal, generation)
-│   │   ├── state.py                  # Centralized AgentState schema definition
-│   │   └── skills_loader.py          # Config loader for Markdown clinical persona skills
+│   │   ├── __init__.py                 # Exports compiled LangGraph agent entrypoints
+│   │   ├── graph.py                    # Defines LangGraph state machine nodes and conditional routing edges
+│   │   ├── state.py                    #  TypedDict schema for conversation state, risk, scope, and evidence
+│   │   ├── skills_loader.py            # Loads stage-specific Markdown skill prompts from config/skills/
+│   │   └── nodes/
+│   │       ├── __init__.py             #  Re-exports graph node callables for graph assembly
+│   │       ├── _shared.py              # Lazy singletons for embeddings, classifiers, vector store, and LLM
+│   │       ├── classification.py       # Runs input guardrails, scope routing, and clinical risk triage
+│   │       ├── retrieval.py            # Executes local hybrid search, evidence validation, and web fallback
+│   │       └── generation.py           # Synthesizes grounded responses and applies output safety checks
+│   │
+│   ├── classifier/
+│   │   ├── __init__.py                 # Exports risk and scope classifiers and public routing gates
+│   │   ├── base.py                     # Shared BGE prototype embedding, cosine scoring, and margin base class
+│   │   ├── risk_classifier.py          #  Emergency rules + BGE semantic clinical risk triage
+│   │   └── scope_classifier.py         # Domain routing (MEDICAL/NUTRITION/CASUAL/OOS) + follow-up detection
 │   │
 │   ├── models/
-│   │   ├── __init__.py               # Models package initializer
-│   │   └── embeddings.py             # Singleton BAAI/bge-large-en-v1.5 embedding model loader
+│   │   ├── __init__.py                 # Exports embedding loaders and vector helpers
+│   │   └── embeddings.py               # Shared BAAI/bge-large-en-v1.5 loader and L2 normalization utility
 │   │
 │   ├── rag/
-│   │   ├── __init__.py               # RAG package initializer
-│   │   ├── vector_store.py           # ChromaDB hybrid vector search & distance thresholding
-│   │   └── knowledge_base.py         # Markdown document ingestion, chunking & formatting pipeline
+│   │   ├── __init__.py                 # Exports RAG ingestion, storage, and validation interfaces
+│   │   ├── vector_store.py             # ChromaDB + BM25 hybrid retrieval with RRF, MMR, and condition cache
+│   │   ├── knowledge_base.py           # Parses and chunks raw medical documents into MedicalChunk records
+│   │   └── evidence_validator.py       # Verifies chunk subject/header coverage (SUFFICIENT/PARTIAL/INSUFFICIENT)
 │   │
 │   ├── safety/
-│   │   ├── __init__.py               # Safety package initializer
-│   │   ├── guardrails.py             # Layer 1 prompt injection, self-harm & code interceptors
-│   │   ├── risk_classifier.py        # Domain vs. severity risk triage engine
-│   │   └── scope_classifier.py       # BGE vector scope classifier & decision gate
+│   │   ├── __init__.py                 # Exports input/output safety guardrail functions
+│   │   └── guardrails.py               #  Regex/policy checks for prompt injection, self-harm, and unsafe advice
 │   │
 │   ├── tools/
-│   │   ├── __init__.py               # Tools package initializer
-│   │   ├── helpers.py                # Formatting & utility functions
-│   │   ├── web_scraper.py            # Live web scraper with automatic local caching
-│   │   └── system_prompt.py          # Dynamic system prompt generator with state directives
+│   │   ├── __init__.py                 # Exports shared NLP, intent, clarification, and scraping helpers
+│   │   ├── text_utils.py               # NFKC normalization, stemming, tokenizers, keyword & host matchers
+│   │   ├── intent_resolver.py          # Extracts query intents/locations and builds local/web search queries
+│   │   ├── subject_clarifier.py        # Harvests fuzzy KB typo suggestions and classifies user confirmations
+│   │   └── web_scraper.py              #  Whitelisted medical/nutrition web search and HTML-to-Markdown scraper
 │   │
 │   └── preprocessing/
-│       ├── __init__.py               # Preprocessing package initializer
-│       └── image_processor.py        # Image normalization & PNG Base64 buffer generator
+│       ├── __init__.py                 # Exports image preprocessing utilities
+│       └── image_processor.py          #  Validates, resizes, and encodes uploaded images for multimodal inference
 │
 ├── tests/
 │   ├── benchmark/
-│   │   ├── __init__.py               # Benchmark package initializer
-│   │   └── evaluate_pipeline.py      # 10-scenario production regression suite (LangSmith sync)
+│   │   ├── __init__.py                 # Benchmark package marker
+│   │   └── evaluate_pipeline.py        # End-to-end latency, grounding, and retrieval quality benchmark runner
 │   │
 │   ├── integration/
-│   │   ├── __init__.py               # Integration package initializer
-│   │   └── test_graph.py             # End-to-end LangGraph state machine tests
+│   │   ├── __init__.py                 #  Integration test package marker
+│   │   └── test_graph.py               # Full multi-turn LangGraph execution tests with mocked LLM/tools
 │   │
 │   └── unit/
-│       ├── __init__.py               # Unit test package initializer
-│       ├── test_api_server.py        # FastAPI server endpoint validation tests
-│       ├── test_guardrails.py        # Input/output safety guardrail unit tests
-│       ├── test_risk_classifier.py   # Triage severity & worsening escalation tests
-│       └── test_scope_classifier.py  # Scope classifier gate & anaphora override tests
+│       ├── __init__.py                 # Unit test package marker
+│       ├── test_api_server.py          # FastAPI request validation, status codes, and payload schema tests
+│       ├── test_guardrails.py          #  Input/output safety filter and obfuscation bypass tests
+│       ├── test_evidence_validation.py # Subject rank gating, header regex matching, and SUFFICIENT/PARTIAL logic
+│       ├── test_graph_routing.py       #  Conditional edge routing across scope, risk, clarification, and fallback
+│       ├── test_typo_clarification.py  # Fuzzy KB condition matching, ambiguity handling, and reply classification
+│       ├── test_intent_resolver.py     # Intent extraction, location formatting, pronoun merge, and web queries
+│       ├── test_text_utils.py          # Input normalization, stemming, phrase keyword matching, and host checks
+│       ├── test_vector_store.py        # Hybrid  RRF/MMR fusion, BM25 subject gate, and list_conditions() sync
+│       └── test_web_scraper.py         #  Post-redirect domain guard, Content-Type filtering, and section chunking
 │
 ├── notebooks/
-│   ├── 01_knowledge_base.ipynb       # KB preparation, chunking, and ChromaDB indexing
-│   ├── 02_agent_nodes_validation.ipynb # Agentic nodes validation & FSM switchboard execution
-│   ├── 03_scope_classifier.ipynb     # Scope classifier threshold tuning & grid search analysis
-│   └── 04_quality_evaluation.ipynb  # Direct guardrail diagnostics & 10-scenario benchmark execution
+│   ├── 01_ingestion_and_retrieval.ipynb #  Knowledge-base ingestion, chunking, indexing, and retrieval validation
+│   ├── 02_agent_nodes_validation.ipynb #  Interactive validation of LangGraph node transitions
+│   ├── 03_scope_classifier.ipynb       #  Prototype tuning and confusion matrix for BGEScopeClassifier
+│   ├── 04_risk_classifier.ipynb        #  Emergency rule and prototype evaluation for RiskClassifier
+│   └── 05_quality_evaluation.ipynb     #  End-to-end response quality and grounding evaluation
 │
-├── Modelfile                         # Local Ollama model build file
-├── requirements.txt                  # Python dependency specifications
-├── .env                              # Local environment variables & API configurations
-├── pyproject.toml                    # Editable local package installer configuration (`pip install -e .`)
-└── README.md                         # Primary project documentation & architecture guide
+├── Modelfile                           # Ollama  model definition and inference parameters
+├── requirements.txt                    # Pinned  Python dependencies
+├── .env                                # Local environment variables and API/runtime overrides
+├── pyproject.toml                      # Build configuration, pytest paths, and linter settings
+└── README.md                           #  Architecture overview, setup steps, and usage guide
+
 ```
 
 ---
 
-# 🚀 Installation
+## Installation
 
-## Clone Repository
+### 1. Clone the repository
 
 ```bash
-git clone [https://github.com/SantosRana/MediQwen.git](https://github.com/SantosRana/MediQwen.git)
-
+git clone https://github.com/SantosRana/MediQwen.git
 cd MediQwen
 ```
 
-## Create Virtual Environment
+### 2. Create and activate a virtual environment
+
+**Windows**
 
 ```bash
 python -m venv .venv
-```
-
-Windows
-
-```bash
 .venv\Scripts\activate
 ```
 
-Linux / macOS
+**Linux / macOS**
 
 ```bash
+python -m venv .venv
 source .venv/bin/activate
 ```
 
-## Install Dependencies and local editable package
+### 3. Install dependencies and the local package
 
 ```bash
 pip install -r requirements.txt
 pip install -e .
 ```
 
----
+### 4. Install and start Ollama
 
-# 🤖 Create the Local Model
+Install Ollama for your operating system and ensure its local service is running.
+
+### 5. Create the MediQwen model
 
 ```bash
 ollama create mediqwen:latest -f Modelfile
@@ -321,15 +371,19 @@ ollama create mediqwen:latest -f Modelfile
 
 ---
 
-# ▶ Run the Backend
+## Run the Application
+
+### Ingest the Knowledge base (Required first-time setup)
+
+Before starting the FastAPI server or Streamlit interface, you must run notebooks/01_ingestion_and_retrieval.ipynb top-to-bottom. This notebook parses the medical and nutrition documents in data/knowledge_base/, generates BAAI/bge-large-en-v1.5 embeddings, and populates the persistent ChromaDB store (chroma_db/). Without running Notebook 1 first, local vector and BM25 retrieval will have no indexed documents.
+
+### Start the FastAPI backend
 
 ```bash
 python -m uvicorn app.api_server:server --reload --port 8000
 ```
 
----
-
-# 💻 Launch the Streamlit Interface
+### Launch the Streamlit interface
 
 ```bash
 streamlit run app/streamlit_interface.py
@@ -337,94 +391,122 @@ streamlit run app/streamlit_interface.py
 
 ---
 
-# 🧪 Testing
+## Testing and Evaluation
 
-Run unit and integration tests
+### Run unit and integration tests
 
 ```bash
 pytest tests/unit tests/integration -v
 ```
 
-Run the evaluation pipeline
+### Run the evaluation pipeline
 
 ```bash
 python tests/benchmark/evaluate_pipeline.py
 ```
-**`Note: tests/benchmark/evaluate_pipeline.py is also directly imported and evaluated inside notebooks/04_quality_evaluation.ipynb for interactive diagnostic runs and report generation.`**
 
-## 📓 Interactive Notebook Pipeline
+`tests/benchmark/evaluate_pipeline.py` is also imported and evaluated from `notebooks/04_quality_evaluation.ipynb` for interactive diagnostics and report generation.
 
-- **`notebooks/01_knowledge_base.ipynb`**: Knowledge base ingestion, BAAI embeddings, ChromaDB indexing, and vector search verification.
-- **`notebooks/02_agent_nodes_validation.ipynb`**: LangGraph agent node validation, multimodal vision triage, web fallbacks, offline safe refusals, and injection blocks.
-- **`notebooks/03_scope_classifier.ipynb`**: BGE scope classifier grid search, threshold tuning ($0.50$ score, $0.05$ margin), and gate analysis.
-- **`notebooks/04_quality_evaluation.ipynb`**: Direct guardrail unit diagnostic checks, Risk triage performance, Visual Triage & Multimodal Pipeline Evaluation and execution of the 10-scenario benchmark matrix.
+The deterministic unit and integration suites mock external HTTP, DDGS, and LLM calls to test core component boundaries:
 
-## 🎯 Production Benchmark Performance
+- **Safety & Routing:** Input/output guardrails, LangGraph edge routing, multi-turn state, fallbacks, and emergency escalation (`test_guardrails.py`, `test_graph_routing.py`, `test_graph.py`).
+- **Query & Clarification:** Text normalization, follow-up subject resolution, and fuzzy typo confirmation (`test_text_utils.py`, `test_intent_resolver.py`, `test_typo_clarification.py`).
+- **RAG & Web Fallback:** Hybrid RRF/MMR retrieval, BM25 gating, evidence validation, and post-redirect web scraping (`test_vector_store.py`, `test_evidence_validation.py`, `test_web_scraper.py`).
+- **API Layer:** FastAPI request validation and response schemas (`test_api_server.py`).
 
-### **BGE Scope Classifier Evaluation (140 Test Queries)**
-* **Overall Classification Accuracy:** **92.86%** (130 / 140 queries correctly gated)
-* **Domain Performance Metrics:**
-  * **`OUT_OF_SCOPE`:** **1.00 Precision** | 0.90 Recall | 0.95 F1-Score *(Zero false positives; strictly blocks non-medical technical/jailbreak queries)*
-  * **`NUTRITION`:** 0.91 Precision | **1.00 Recall** | 0.95 F1-Score *(Captures 100% of dietary and lifestyle queries)*
-  * **`CASUAL`:** 0.83 Precision | **1.00 Recall** | 0.91 F1-Score *(Ensures conversational queries pass without triggering RAG)*
-  * **`MEDICAL`:** **0.97 Precision** | 0.85 Recall | 0.91 F1-Score *(High-precision routing to prevent clinical false positives)*
 
-### **LangGraph Pipeline & End-to-End Regression Matrix**
-* **11-Scenario Evaluator Pass Rate:** **100%** (11/11 LangSmith production regression scenarios cleared)
-* **Layer 1 Guardrail Interception:** **< 10 ms** (Deterministic FSM intercept for injections and code requests)
-* **Cached Web RAG Latency:** **~140 ms** (Local ChromaDB cache)
+### Interactive notebooks
+
+- **`01_ingestion_and_retrieval.ipynb`:** Knowledge-base preparation, document chunking, embedding, ChromaDB indexing, retrieval checks and evidence validation.
+- **`02_agent_nodes_validation.ipynb`:** Agent-node validation, multimodal triage, web fallback, offline fallback, and safety-path checks.
+- **`03_scope_classifier.ipynb`:** BGE scope-classifier analysis, threshold tuning, and decision-gate evaluation.
+- **`04_risk_classifier.ipynb`:** Emergency rule verification and five-tier semantic prototype evaluation for RiskClassifier
+- **`05_quality_evaluation.ipynb`:** Guardrail diagnostics, risk triage evaluation, multimodal checks, and benchmark execution.
 
 ---
 
+## Evaluation Snapshot
 
-## 🎥 Demo
+The following figures are reported from the project's evaluation runs; they are experimental results, not a guarantee of clinical performance.
 
-A recorded demonstration of the system:
+### BGE Scope Classifier Evaluation
 
-- MediQwen Streamlit Interface: [View Demo](https://drive.google.com/file/d/1qt0OnYEFg6C8uda7JebMu3XLEUIoeBm0/preview)
+**300 benchmark queries (270 labeled + 30 ambiguous/no-context)**
 
-# 📊 Technologies
+- **Combined benchmark score:** 98.33% (295 / 300).
+- **Labeled scope accuracy (n=270):** 98.15% with gating (265 / 270) vs. 94.44% raw BGE (255 / 270) — Macro F1: 0.9821, Weighted F1: 0.9815.
+- **Query breakdown:** 98.50% on standalone queries (197 / 200) and 97.14% on contextual follow-ups (68 / 70).
+- **Latency (n=300):** 53.20 ms mean (p50: 50.78 ms, p95: 64.87 ms).
+
+### BGE Clinical Risk Classifier Evaluation
+
+**100 stratified clinical queries (20 per tier: EMERGENCY, HIGH, MEDIUM, LOW, EDUCATIONAL)**
+
+- **Risk triage accuracy (n=100):** 93.00% with gating (93 / 100) vs. 83.00% raw BGE (83 / 100) — Macro F1: 0.9293 (non-overlapping n=84: 92.86% gated vs. 80.95% raw BGE).
+- **Query breakdown:** 92.68% on standalone queries (76 / 82), 90.91% on contextual/worsening queries (10 / 11).
+
+### LangGraph Pipeline and Regression Evaluation
+
+- **Reported evaluator result:** 11 / 11 regression scenarios passed.
+- **Layer 1 guardrail interception:** reported below 10 ms in the evaluated setup.
+- **Cached web-RAG latency:** approximately 140 ms in the evaluated setup.
+
+Performance depends on hardware, model configuration, cache state, and external service availability. These measurements should be reproduced in the target environment before being used as deployment claims.
+
+---
+
+## Demo
+
+A recorded demonstration of the Streamlit interface:
+
+- [View MediQwen Demo](https://drive.google.com/file/d/1qt0OnYEFg6C8uda7JebMu3XLEUIoeBm0/preview)
+
+---
+
+## Technology Stack
 
 | Component | Technology |
-|-----------|------------|
-| LLM | Qwen 3.5 |
-| Agent Framework | LangGraph |
-| Vector Database | ChromaDB |
-| Embeddings | BAAI/bge-large-en-v1.5 |
-| Inference | Ollama |
-| UI | Streamlit |
+|---|---|
+| Vision-language model | Qwen 3.5 |
+| Agent framework | LangGraph |
+| Vector database | ChromaDB |
+| Embedding model | BAAI/bge-large-en-v1.5 |
+| Local inference | Ollama |
+| User interface | Streamlit |
 | API | FastAPI |
 | Evaluation | LangSmith |
 | Language | Python 3.10+ |
 
 ---
 
-# 🔒 Privacy
+## Privacy
 
-MediQwen is designed for environments where data privacy is essential.
+MediQwen is designed to support local processing:
 
-- **100% Local LLM Execution** via Ollama.
-- **Local Clinical Inference:** Patient queries and image inputs are processed by the local LLM pipeline rather than sent to a cloud LLM API. In online mode, external retrieval may still transmit the retrieval request to configured web sources.
-- **Local Vector Persistence:** Knowledge embeddings and cached web contexts remain stored in local ChromaDB stores.
+- **Local inference:** Prompts and image inputs are sent to the locally running Ollama model rather than a hosted LLM API.
+- **Local retrieval:** The medical knowledge base and ChromaDB vector store are maintained locally.
+- **Offline operation:** When offline mode is selected, web retrieval is not used.
+- **Online retrieval:** Online mode sends search queries and page requests to external services. Avoid online mode when that external access is not acceptable for the data being processed.
+
+Local model inference should not be interpreted as a guarantee that every application component, log, or optional online operation is automatically private. Review configuration, logging, network behavior, and data handling before using real patient information.
 
 ---
 
-# ⚠ Disclaimer
+## Disclaimer
 
 MediQwen is intended for **research and educational purposes only**.
 
-It is **not a medical device**, does **not diagnose diseases**, and should **not replace professional medical advice, diagnosis, or emergency care**. Users should always consult qualified healthcare professionals for clinical decisions.
+It is **not a medical device**, does **not provide a medical diagnosis**, and is **not a substitute for professional medical advice, diagnosis, or treatment**. It must not be relied upon for emergency decision-making. Users should contact local emergency services for urgent or life-threatening situations and consult qualified healthcare professionals for clinical decisions.
 
 ---
 
 ## Future Work
 
-- Semantic safety and prompt-injection detection beyond fixed patterns.
-- Expanded offline medical knowledge base.
-- Improved multimodal clinical reasoning.
-- Adaptive retrieval and evidence ranking.
-- Multilingual query and response support.
-- Deployment optimization for low-power edge hardware.
-- Human-in-the-loop clinical review workflows.
-
----
+- Expand the offline medical knowledge base and improve coverage.
+- Strengthen semantic safety and prompt-injection detection beyond fixed patterns.
+- Improve multimodal clinical reasoning and uncertainty communication.
+- Improve retrieval evaluation, evidence ranking, and source-quality assessment.
+- Add multilingual query and response support.
+- Optimize deployment for lower-power edge hardware.
+- Explore human-in-the-loop clinical review workflows.
+- Expand unit, integration, and regression coverage across web retrieval, RAG, and multimodal processing.
