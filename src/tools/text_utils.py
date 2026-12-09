@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from config.settings import (
     ALLERGY_KEYWORDS,
+    GENERIC_METADATA_LABELS,
     NON_TOPIC_WORDS,
     NUTRITION_KEYWORDS,
     QUERY_FILLERS,
@@ -54,13 +55,12 @@ GENERIC_CLINICAL_TERMS: FrozenSet[str] = GENERIC_QUALIFIERS | frozenset({
     "symptom", "symptoms", "sign", "signs",
     "problem", "problems", "issue", "issues",
     "treatment", "treatments", "treat", "therapy", "therapies", "remedy", "remedies", "cure",
-    "option", "options", "alternative", "alternatives",
+    "alternative", "alternatives",
     "contraindication", "contraindications", "dosage", "dosing", "dose", "doses",
     "side", "effect", "effects", "complication", "complications", "risk", "risks", "factor", "factors",
     "prognosis", "diagnosis", "diagnose", "test", "tests", "recovery", "outcome", "outcomes",
     "cause", "causes", "prevention", "prevent", "management", "manage",
-    "overview", "guidance", "information", "info", "advice", "help",
-    "health", "care", "doctor", "patient", "type", "types",
+    "guidance", "doctor", "patient", "type", "types",
 })
 
 _GENERIC_WORDS: FrozenSet[str] = SCAFFOLD_WORDS | NON_TOPIC_WORDS | GENERIC_CLINICAL_TERMS | frozenset({
@@ -85,13 +85,17 @@ def content_tokens(text: str) -> Set[str]:
 def extract_candidate_terms(raw: str) -> List[str]:
     """Normalize and split compound metadata labels on parenthetical or list delimiters."""
     cleaned = raw.strip().lower()
-    if not cleaned or cleaned in NON_TOPIC_WORDS:
+    if not cleaned or cleaned in NON_TOPIC_WORDS or cleaned in GENERIC_METADATA_LABELS:
         return []
 
     terms: List[str] = []
     for segment in re.split(r"[(),/;]", cleaned):
         term = segment.strip()
-        if len(term) >= 4 and term not in NON_TOPIC_WORDS:
+        if (
+            len(term) >= 4
+            and term not in NON_TOPIC_WORDS
+            and term not in GENERIC_METADATA_LABELS
+        ):
             terms.append(term)
     return terms
 
@@ -125,6 +129,12 @@ def normalize_input_text(text: str) -> str:
         if ch in "\n\t" or unicodedata.category(ch) != "Cc"
     )
 
+def normalize_expression(text: str) -> str:
+    """Normalize conversational replies for affirmation/negation lookup."""
+    cleaned = normalize_input_text(text).lower()
+    cleaned = re.sub(r"[^a-z0-9'\s]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
 
 def normalize_query(query: str) -> str:
     """
@@ -153,8 +163,9 @@ def tokens(text: str) -> Set[str]:
 def scaffold_tokens(text: str) -> List[str]:
     text = normalize_input_text(text).lower().replace("'", "")
     text = re.sub(r"\bvitamin\s+([a-k]\d{0,2})\b", r"vitamin-\1", text)
+    text = re.sub(r"\bhepatitis\s+([a-e])\b", r"hepatitis-\1", text)
+    text = re.sub(r"\bgroup\s+([ab])(?=\s+strep\w*\b)", r"group-\1", text)
     return [t for t in re.findall(r"[\w-]+", text) if t not in SCAFFOLD_WORDS]
-
 
 # ---------------------------------------------------------------------------
 # Phrase-Safe Keyword & Domain Matching
@@ -187,28 +198,39 @@ def matches_keywords(
     return bool(pattern.search(text))
 
 
+def is_allergy_query(text: str) -> bool:
+    """Return True when text matches any precompiled clinical allergy keyword or phrase."""
+    return matches_keywords(text, _ALLERGY_KEYWORD_RE)
+
+
 def detect_search_domain(query: str) -> str:
     """Phrase-safe search intent classifier (allergy safety override -> nutrition -> clinical)."""
-    if matches_keywords(query, _ALLERGY_KEYWORD_RE):
+    if is_allergy_query(query):
         return "clinical"
     if matches_keywords(query, _NUTRITION_KEYWORD_RE):
         return "nutrition"
     return "clinical"
 
 
-# ---------------------------------------------------------------------------
-# Trusted Web Host Matching & Metadata Factory
-# ---------------------------------------------------------------------------
-def is_allowed_domain(url: str, allowed_domains: Iterable[str]) -> bool:
+_TRUSTED_HOSTS: FrozenSet[str] = frozenset(
+    domain.lower().removeprefix("www.") for domain in TRUSTED_WEB_SOURCES
+)
+
+
+def is_allowed_domain(url: str, allowed_domains: Iterable[str] = _TRUSTED_HOSTS) -> bool:
     """Validate a URL's hostname against exact allowed domains and subdomains."""
     try:
         hostname = (urlparse(url).hostname or "").lower().rstrip(".")
         if not hostname:
             return False
+        normalized_domains = (
+            allowed_domains
+            if isinstance(allowed_domains, frozenset)
+            else tuple(d.lower().removeprefix("www.") for d in allowed_domains)
+        )
         return any(
-            hostname == domain.lower().removeprefix("www.")
-            or hostname.endswith(f".{domain.lower().removeprefix('www.')}")
-            for domain in allowed_domains
+            hostname == domain or hostname.endswith(f".{domain}")
+            for domain in normalized_domains
         )
     except Exception:
         return False

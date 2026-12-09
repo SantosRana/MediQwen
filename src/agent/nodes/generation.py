@@ -5,23 +5,78 @@ and Ollama LLM clinical synthesis with output guardrails.
 """
 
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 
-from agent.nodes._shared import get_guardrails, logger, match_medical_subject
+from agent.nodes._shared import get_guardrails, get_vector_store, logger
 from agent.skills_loader import load_skill
 from agent.state import AgentState
 from config.settings import (
+    MAX_CONTEXT_CHARS,
+    MEDICAL_SUBJECT_PATTERNS,
     MODEL_ID,
+    NON_TOPIC_WORDS,
     OLLAMA_CHAT_URL,
     OLLAMA_DEFAULT_MAX_TOKENS,
     OLLAMA_EXTENDED_MAX_TOKENS,
     OLLAMA_GENERATION_TIMEOUT,
     OLLAMA_NUM_CTX,
 )
-from rag.evidence_validator import PARTIAL
+from rag.evidence_validator import PARTIAL, build_evidence_note
 from safety.guardrails import Guardrails
+from tools.subject_clarifier import get_known_kb_conditions
+from tools.text_utils import GENERIC_CLINICAL_TERMS
+
+
+def _format_bounded_context(
+    chunks: Sequence[Any],
+    max_chars: int = MAX_CONTEXT_CHARS,
+) -> str:
+    """Format retrieved context chunks within a hard character budget to protect system prompt tokens."""
+    blocks: List[str] = []
+    used = 0
+    for chunk in chunks:
+        text = (
+            chunk.page_content
+            if hasattr(chunk, "page_content")
+            else str(chunk)
+        ).strip()
+        if not text:
+            continue
+        remaining = max_chars - used
+        if remaining <= 120:
+            break
+        if len(text) > remaining:
+            text = text[: remaining - 3].rstrip() + "..."
+        blocks.append(text)
+        used += len(text) + 2
+    return "\n\n".join(blocks)
+
+
+def _extract_validated_vlm_subject(generated_text: str) -> Optional[str]:
+    """
+    Extract a clinical subject from multimodal VLM output only when it matches
+    a single, non-generic condition known in the local KB.
+    """
+    kb_conditions = set(get_known_kb_conditions(get_vector_store()))
+    if not kb_conditions:
+        return None
+
+    hits: set[str] = set()
+    for pattern in MEDICAL_SUBJECT_PATTERNS:
+        for match in pattern.finditer(generated_text):
+            candidate = match.group(1).strip().lower()
+            if (
+                candidate in GENERIC_CLINICAL_TERMS
+                or candidate in NON_TOPIC_WORDS
+                or len(candidate) < 4
+            ):
+                continue
+            if candidate in kb_conditions:
+                hits.add(candidate)
+
+    return next(iter(hits)) if len(hits) == 1 else None
 
 
 def safe_refusal_node(state: AgentState) -> Dict[str, Any]:
@@ -66,6 +121,7 @@ def safe_refusal_node(state: AgentState) -> Dict[str, Any]:
             "followup_pending": True,
             "suggested_subject": suggested_subject,
             "pending_query": state.get("pending_query") or query,
+            "pending_scope": state.get("pending_scope") or state.get("scope"),
             "ambiguous_subject": False,
             "routing_trace": [f"safe_refusal -> suggest({suggested_subject})"],
         }
@@ -83,6 +139,7 @@ def safe_refusal_node(state: AgentState) -> Dict[str, Any]:
             "followup_pending": False,
             "suggested_subject": None,
             "pending_query": None,
+            "pending_scope": None,
             "ambiguous_subject": True,
             "routing_trace": ["safe_refusal -> ambiguous_subject"],
         }
@@ -111,6 +168,7 @@ def safe_refusal_node(state: AgentState) -> Dict[str, Any]:
         "followup_pending": False,
         "suggested_subject": None,
         "pending_query": None,
+        "pending_scope": None,
         "ambiguous_subject": False,
     }
 
@@ -225,7 +283,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
         active_skill = "evidence_synthesis"
         active_skill_prompt = load_skill(active_skill)
         gap = state.get("evidence_note") or (
-            state.get("evidence_reason")
+            build_evidence_note(PARTIAL, state.get("evidence_reason") or "")
             if state.get("evidence_status") == PARTIAL
             else None
         )
@@ -242,18 +300,10 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
         requires_retrieval,
     )
 
-    # 6. Format Retrieved Evidence
+    # 6. Format Retrieved Evidence (bounded to protect system prompt tokens)
     context_str = ""
     if retrieved_context:
-        formatted_docs = "\n\n".join(
-            (
-                doc.page_content
-                if hasattr(doc, "page_content")
-                else str(doc)
-            )
-            for doc in retrieved_context
-        )
-
+        formatted_docs = _format_bounded_context(retrieved_context)
         context_str = (
             "\n\n=== APPROVED CLINICAL CONTEXT ===\n"
             f"{formatted_docs}"
@@ -278,7 +328,6 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
         )
 
     # 8. Build Ollama Chat Payload
-    # Allow larger output buffers for visual triage and emergency escalations
     max_tokens = (
         OLLAMA_EXTENDED_MAX_TOKENS
         if (dialog_state == "multimodal_triage" or risk_tier == "EMERGENCY")
@@ -337,6 +386,22 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             time.perf_counter() - generation_start
         ) * 1000.0
 
+        prompt_tokens = response_data.get("prompt_eval_count")
+        if isinstance(prompt_tokens, int):
+            warn_threshold = int(OLLAMA_NUM_CTX * 0.85)
+            if prompt_tokens >= warn_threshold:
+                logger.warning(
+                    "⚠️ Ollama prompt_eval_count=%d/%d is near or at OLLAMA_NUM_CTX; system prompt truncation risk",
+                    prompt_tokens,
+                    OLLAMA_NUM_CTX,
+                )
+            else:
+                logger.info(
+                    "📏 Ollama prompt_eval_count=%d/%d",
+                    prompt_tokens,
+                    OLLAMA_NUM_CTX,
+                )
+
         logger.info(
             "⏱️ Ollama generation completed: %.2f ms",
             generation_latency_ms,
@@ -377,16 +442,16 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
                 )
 
         # ---------------------------------------------------------
-        # Multimodal Subject Extraction
+        # Multimodal Subject Extraction (KB-verified & unambiguous only)
         # ---------------------------------------------------------
         extracted_subject = clinical_subject
 
         if dialog_state == "multimodal_triage" and not extracted_subject:
-            matched_subject = match_medical_subject(generated_text.lower())
+            matched_subject = _extract_validated_vlm_subject(generated_text)
             if matched_subject:
                 extracted_subject = matched_subject
                 logger.info(
-                    "🏷️ Extracted clinical subject: %s",
+                    "🏷️ Extracted KB-verified clinical subject: %s",
                     extracted_subject,
                 )
 

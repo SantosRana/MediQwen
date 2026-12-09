@@ -2,13 +2,15 @@
 
 import hashlib
 import logging
-from typing import Any, Dict, List, Tuple
+import re
+from typing import Any, Dict, FrozenSet, List, Tuple
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 import requests
 
+from config.settings import TRUSTED_WEB_SOURCES
 from tools.text_utils import is_allowed_domain, match_trusted_source
 
 logger = logging.getLogger("medigemma_scraper")
@@ -20,25 +22,30 @@ class MedicalWebScraper:
     as a backup fallback whenever local database lookups fail.
     """
 
-    # Static-HTML institutional domains compatible with requests + BeautifulSoup
-    NUTRITION_DOMAINS = [
-        "medlineplus.gov",
-        "nhs.uk",
-        "ods.od.nih.gov",
-        "nutrition.gov",
-    ]
+    # Static-HTML exclusions for any trusted domains that require JS rendering
+    _NON_STATIC_DOMAINS: FrozenSet[str] = frozenset()
 
-    CLINICAL_DOMAINS = [
-        "nhs.uk",
-        "who.int",
-        "medlineplus.gov",
-        "mayoclinic.org",
-        "cdc.gov",
-    ]
+    NUTRITION_DOMAINS: Tuple[str, ...] = tuple(
+        domain
+        for domain, info in TRUSTED_WEB_SOURCES.items()
+        if "nutrition" in info.get("domains", ())
+        and domain not in _NON_STATIC_DOMAINS
+    )
 
-    _NOISE_HEADERS = (
+    CLINICAL_DOMAINS: Tuple[str, ...] = tuple(
+        domain
+        for domain, info in TRUSTED_WEB_SOURCES.items()
+        if "clinical" in info.get("domains", ())
+        and domain not in _NON_STATIC_DOMAINS
+    )
+
+    _ALL_TRUSTED_DOMAINS: FrozenSet[str] = frozenset(
+        NUTRITION_DOMAINS + CLINICAL_DOMAINS
+    )
+
+    _NOISE_EXACT: FrozenSet[str] = frozenset({"source", "sources"})
+    _NOISE_PREFIXES: Tuple[str, ...] = (
         "reference",
-        "source",
         "read this next",
         "related",
         "more on",
@@ -57,6 +64,11 @@ class MedicalWebScraper:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.5",
         }
+
+    @classmethod
+    def _is_noise(cls, header: str) -> bool:
+        h = header.lower().strip(" :")
+        return h in cls._NOISE_EXACT or h.startswith(cls._NOISE_PREFIXES)
 
     def fetch_whitelisted_urls(
         self,
@@ -194,16 +206,16 @@ class MedicalWebScraper:
                 continue  # avoid double-counting nested <p> inside <li>
             text = el.get_text(" ", strip=True)
             if el.name in ("h2", "h3"):
-                if units and not header.lower().startswith(cls._NOISE_HEADERS):
+                if units and not cls._is_noise(header):
                     sections.append((header, units))
                 header, units = text, []
             elif len(text) > (15 if el.name == "li" else 40):
                 units.append(text)
-        if units and not header.lower().startswith(cls._NOISE_HEADERS):
+        if units and not cls._is_noise(header):
             sections.append((header, units))
         return sections
 
-    def scrape_to_structured_markdown(self, url: str, query_condition: str) -> List[Dict[str, Any]]:
+    def scrape_to_structured_markdown(self, url: str) -> List[Dict[str, Any]]:
         """
         Scrapes raw web pages, extracts clean prose, and builds structured,
         metadata-enriched chunks for RAG embedding.
@@ -228,8 +240,7 @@ class MedicalWebScraper:
             response.raise_for_status()
 
             # Guardrail 1: Post-redirect domain check
-            all_trusted = self.NUTRITION_DOMAINS + self.CLINICAL_DOMAINS
-            if not is_allowed_domain(response.url, all_trusted):
+            if not is_allowed_domain(response.url, self._ALL_TRUSTED_DOMAINS):
                 logger.warning("🚫 Rejected redirect to untrusted domain: %s", response.url)
                 return []
 
@@ -240,27 +251,25 @@ class MedicalWebScraper:
                 return []
 
             soup = BeautifulSoup(response.text, "html.parser")
+            raw_doc_title = soup.title.get_text(" ", strip=True) if soup.title else ""
 
-            # Extract title
-            page_title = soup.find("h1")
-            title_text = page_title.get_text(" ", strip=True) if page_title else (query_condition or "").strip().title()
-
-            # Strip non-semantic elements
+            # Strip non-semantic elements before extracting H1 so header/nav logos are ignored
             for tag in soup(["script", "style", "nav", "header", "footer", "form", "aside", "iframe"]):
                 tag.extract()
+
+            content_root = soup.find("article") or soup.find("main") or soup
+            page_h1 = content_root.find("h1") or soup.find("h1")
+            title_text = page_h1.get_text(" ", strip=True) if page_h1 else ""
+            if not title_text and raw_doc_title:
+                title_text = re.split(r"\s[|\-–—]\s", raw_doc_title)[0].strip()
 
             # Shared host/subdomain metadata lookup using final redirected URL
             source_info = match_trusted_source(response.url)
             source_org = source_info["name"]
             trust_score = source_info["score"]
+            condition = title_text.strip().lower()
 
-            # Prefer explicit clinical_subject; fall back to page H1 when empty
-            condition = (query_condition or "").strip().lower()
-            if not condition:
-                condition = title_text.strip().lower()
-
-            root = soup.find("article") or soup.find("main") or soup
-            sections = self._extract_sections(root)
+            sections = self._extract_sections(content_root)
             if not sections:
                 return []
 

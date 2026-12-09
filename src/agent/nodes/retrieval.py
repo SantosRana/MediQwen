@@ -21,7 +21,7 @@ from config.settings import (
     WEB_FALLBACK_TOP_K,
     WEB_SEARCH_MAX_RESULTS,
 )
-from rag.evidence_validator import INSUFFICIENT, PARTIAL, validate_evidence
+from rag.evidence_validator import INSUFFICIENT, PARTIAL, validate_evidence, build_evidence_note
 from tools.intent_resolver import (
     build_local_query,
     build_web_query,
@@ -167,7 +167,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     Emergency instructions are handled separately by the safety and generation layers.
     """
     user_query = state.get("user_query", "").strip()
-    clinical_subject = state.get("clinical_subject")
+    current_scope = state.get("scope")
     risk_level = state.get("risk_level") or "LOW"
 
     # ---------------------------------------------------------
@@ -186,22 +186,75 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             "routing_trace": ["web_search_tool -> retrieval_not_required"],
         }
 
+    # Snapshot unverified local partial context so it survives if web fallback misses
+    has_local_fallback = (
+        bool(state.get("retrieved_context"))
+        and state.get("evidence_status") == PARTIAL
+        and state.get("evidence_reason") == "subject_unverified"
+    )
+    fallback_context = list(state.get("retrieved_context") or []) if has_local_fallback else []
+    fallback_sources = list(state.get("context_sources") or []) if has_local_fallback else []
+    fallback_note = (
+        state.get("evidence_note") or build_evidence_note(PARTIAL, "subject_unverified")
+        if has_local_fallback
+        else None
+    )
+
     vector_store = get_vector_store()
     web_scraper = get_web_scraper()
 
     # ---------------------------------------------------------
-    # 2. Resolve query intent & search domain
+    # 2. Resolve fresh query intent & search domain
     # ---------------------------------------------------------
-    intent = state.get("query_intent")
-    if not intent:
-        intent = resolve_query_intent(
-            user_query=user_query,
-            clinical_subject=clinical_subject,
-            scope=state.get("scope"),
-        )
-
+    intent = _fresh_intent(state)
     search_query = build_web_query(intent) or intent.clean_query
     search_domain = resolve_search_domain(intent)
+
+    def _web_miss_payload(
+        miss_reason: str,
+        miss_note: Optional[str],
+        route_tag: str,
+        *,
+        sugg: Optional[str] = None,
+        p_query: Optional[str] = None,
+        p_scope: Optional[str] = None,
+        ambig: bool = False,
+    ) -> Dict[str, Any]:
+        if has_local_fallback:
+            logger.info(
+                "↩️ Web search missed (%s); preserving %d local subject_unverified fallback chunks.",
+                miss_reason,
+                len(fallback_context),
+            )
+            return {
+                "query_intent": intent,
+                "retrieved_context": fallback_context,
+                "context_sources": fallback_sources,
+                "retrieval_query": search_query,
+                "evidence_status": PARTIAL,
+                "evidence_reason": "subject_unverified",
+                "evidence_note": fallback_note,
+                "risk_level": risk_level,
+                "show_risk_badge": search_domain != "nutrition",
+                "routing_trace": [f"web_search_tool -> {route_tag} -> local_fallback_kept"],
+            }
+
+        return {
+            "query_intent": intent,
+            "retrieved_context": [],
+            "context_sources": [],
+            "retrieval_query": search_query,
+            "evidence_status": INSUFFICIENT,
+            "evidence_reason": miss_reason,
+            "evidence_note": miss_note,
+            "risk_level": risk_level,
+            "show_risk_badge": search_domain != "nutrition",
+            "suggested_subject": sugg,
+            "pending_query": p_query,
+            "pending_scope": p_scope,
+            "ambiguous_subject": ambig,
+            "routing_trace": [f"web_search_tool -> {route_tag} (status=INSUFFICIENT)"],
+        }
 
     logger.info("🔍 Scoped Web Target: '%s' | Domain: '%s'", search_query, search_domain)
 
@@ -215,17 +268,11 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     ) or []
 
     if not urls:
-        return {
-            "retrieved_context": [],
-            "context_sources": [],
-            "retrieval_query": search_query,
-            "evidence_status": INSUFFICIENT,
-            "evidence_reason": "no_trusted_urls_found",
-            "evidence_note": "No trusted medical sources were found for this query.",
-            "risk_level": risk_level,
-            "show_risk_badge": search_domain != "nutrition",
-            "routing_trace": ["web_search_tool -> no_trusted_urls_found"],
-        }
+        return _web_miss_payload(
+            "no_trusted_urls_found",
+            "No trusted medical sources were found for this query.",
+            "no_trusted_urls_found",
+        )
 
     urls = sorted(
         urls,
@@ -234,7 +281,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     )
 
     # ---------------------------------------------------------
-    # 4. Collect cached and freshly scraped documents
+    # 4. Collect cached and freshly scraped documents (validating per URL before caching)
     # ---------------------------------------------------------
     all_web_docs: List[Document] = []
     new_records_to_store: List[Dict[str, Any]] = []
@@ -299,11 +346,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         # 4B. Scrape fresh content on cache miss
         # =====================================================
         try:
-            # Pass empty query_condition so the scraper derives condition from the page's canonical H1
-            raw_chunks = web_scraper.scrape_to_structured_markdown(
-                url,
-                query_condition="",
-            ) or []
+            raw_chunks = web_scraper.scrape_to_structured_markdown(url) or []
         except Exception as exc:
             logger.warning("Scraping failed for %s: %s", url, exc)
             continue
@@ -312,8 +355,11 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             continue
 
         # =====================================================
-        # 4C. Normalize fresh chunks and metadata
+        # 4C. Normalize fresh chunks for this URL and validate before permanent caching
         # =====================================================
+        url_docs: List[Document] = []
+        url_records: List[Dict[str, Any]] = []
+
         for raw_chunk in raw_chunks:
             if isinstance(raw_chunk, Document):
                 text = raw_chunk.page_content
@@ -328,7 +374,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                 continue
 
             title = str(existing_meta.get("title") or "").strip()
-            condition = str(existing_meta.get("condition") or "").strip()
+            condition = str(existing_meta.get("condition") or title).strip()
             section = (
                 existing_meta.get("section_header")
                 or existing_meta.get("section")
@@ -348,24 +394,19 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                     else "General Medicine"
                 ),
             )
-            meta["title"] = title
+            meta["title"] = title or condition
 
             for key in ("author", "published_date"):
                 if existing_meta.get(key):
                     meta[key] = existing_meta[key]
 
             clean_text = text.strip()
-            all_web_docs.append(
-                Document(
-                    page_content=clean_text,
-                    metadata=meta,
-                )
-            )
+            url_docs.append(Document(page_content=clean_text, metadata=meta))
 
             doc_id = hashlib.sha256(f"{url}:{clean_text}".encode("utf-8")).hexdigest()
             if doc_id not in seen_new_ids:
                 seen_new_ids.add(doc_id)
-                new_records_to_store.append(
+                url_records.append(
                     {
                         "id": doc_id,
                         "content": clean_text,
@@ -373,15 +414,35 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                     }
                 )
 
+        if not url_docs:
+            continue
+
+        all_web_docs.extend(url_docs)
+
+        if EVIDENCE_FILTER_ENABLED:
+            _, url_status, _ = validate_evidence(
+                docs=url_docs,
+                intent=intent,
+                keep=len(url_docs),
+            )
+            if url_status == INSUFFICIENT:
+                logger.info(
+                    "⏭️ Skipping KB cache write for %s (per-URL status=INSUFFICIENT)",
+                    url,
+                )
+                continue
+
+        new_records_to_store.extend(url_records)
+
     # ---------------------------------------------------------
-    # 5. Persist only newly scraped documents & refresh BM25
+    # 5. Persist validated newly scraped URLs & mark BM25 dirty
     # ---------------------------------------------------------
     if new_records_to_store:
         try:
             stored = vector_store.add_documents(new_records_to_store)
             if stored:
                 logger.info(
-                    "Stored %d new web chunks in local cache.",
+                    "Stored %d validated web chunks in local cache.",
                     len(new_records_to_store),
                 )
             else:
@@ -396,24 +457,35 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     # 6. Validate all candidate documents together
     # ---------------------------------------------------------
     if not all_web_docs:
-        return {
-            "retrieved_context": [],
-            "context_sources": [],
-            "retrieval_query": search_query,
-            "evidence_status": INSUFFICIENT,
-            "evidence_reason": "no_usable_documents",
-            "evidence_note": (
-                "Trusted sources were found, but no usable document "
-                "content could be retrieved."
-            ),
-            "risk_level": risk_level,
-            "show_risk_badge": search_domain != "nutrition",
-            "routing_trace": ["web_search_tool -> no_usable_documents"],
-        }
+        return _web_miss_payload(
+            "no_usable_documents",
+            "Trusted sources were found, but no usable document content could be retrieved.",
+            "no_usable_documents",
+        )
 
-    suggested_subject: Optional[str] = None
-    ambiguous_subject: bool = False
-    pending_query: Optional[str] = None
+    unnamed_count = sum(
+        1
+        for doc in all_web_docs
+        if not (
+            (doc.metadata or {}).get("condition")
+            or (doc.metadata or {}).get("title")
+        )
+    )
+    if unnamed_count:
+        logger.warning(
+            "⚠️ %d/%d web chunks have empty condition and title metadata before validation.",
+            unnamed_count,
+            len(all_web_docs),
+        )
+
+    suggested_subject: Optional[str] = state.get("suggested_subject")
+    ambiguous_subject: bool = bool(state.get("ambiguous_subject", False))
+    pending_query: Optional[str] = (
+        state.get("pending_query") if (suggested_subject or ambiguous_subject) else None
+    )
+    pending_scope: Optional[str] = (
+        state.get("pending_scope") if (suggested_subject or ambiguous_subject) else None
+    )
 
     if EVIDENCE_FILTER_ENABLED:
         kept_docs, evidence_status, evidence_reason = validate_evidence(
@@ -421,12 +493,6 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
             intent=intent,
             keep=WEB_EVIDENCE_KEEP_K,
         )
-        if evidence_status == INSUFFICIENT:
-            suggested_subject = state.get("suggested_subject")
-            ambiguous_subject = bool(state.get("ambiguous_subject", False))
-            if suggested_subject or ambiguous_subject:
-                pending_query = state.get("pending_query")
-
         if evidence_status == INSUFFICIENT and evidence_reason == "subject_mismatch":
             web_suggested, web_ambiguous = harvest_subject_suggestion(
                 intent, all_web_docs, vector_store
@@ -435,6 +501,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
                 suggested_subject = web_suggested
                 ambiguous_subject = web_ambiguous
                 pending_query = user_query
+                pending_scope = current_scope
     else:
         kept_docs = all_web_docs[:WEB_FALLBACK_TOP_K]
         evidence_status = "DISABLED"
@@ -444,47 +511,29 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     # 7. Handle insufficient / partial evidence status
     # ---------------------------------------------------------
     if evidence_status == INSUFFICIENT:
-        kept_docs = []
-        evidence_note = (
-            "The retrieved documents did not provide sufficient "
-            "evidence for the requested subject. The response should "
-            "avoid presenting unsupported information as established fact."
+        return _web_miss_payload(
+            evidence_reason,
+            build_evidence_note(INSUFFICIENT, evidence_reason),
+            "web_miss",
+            sugg=suggested_subject,
+            p_query=pending_query,
+            p_scope=pending_scope,
+            ambig=ambiguous_subject,
         )
-    elif evidence_status == PARTIAL:
-        evidence_note = (
-            f"Partial evidence ({evidence_reason}). "
-            "The response should clearly identify information gaps "
-            "and avoid unsupported claims."
-        )
-    elif evidence_status == "DISABLED":
-        evidence_note = (
-            "Evidence validation is disabled. Retrieved documents "
-            "have not been checked for subject and intent coverage."
-        )
-    else:
-        evidence_note = None
+
+    evidence_note = build_evidence_note(evidence_status, evidence_reason)
 
     # ---------------------------------------------------------
     # 8. Build List[str] context from retained documents only
     # ---------------------------------------------------------
-    retrieved_context: List[str] = []
-    context_sources: List[str] = []
-
-    for doc in kept_docs:
-        metadata = doc.metadata or {}
-        source = metadata.get("source", "Unknown source")
-        title = metadata.get("title", "")
-        section = metadata.get("section_header", "Overview")
-
-        retrieved_context.append(
-            f"Source: {source}\n"
-            f"Title: {title}\n"
-            f"Section: {section}\n"
-            f"Content:\n{doc.page_content}"
+    retrieved_context = _format_evidence_chunks(kept_docs)
+    context_sources: List[str] = list(
+        dict.fromkeys(
+            (doc.metadata or {}).get("source", "Unknown source")
+            for doc in kept_docs
+            if (doc.metadata or {}).get("source")
         )
-
-        if source and source not in context_sources:
-            context_sources.append(source)
+    )
 
     logger.info(
         "Web retrieval complete | candidates=%d | retained=%d | status=%s (%s) | risk=%s",
@@ -498,6 +547,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
     web_outcome = "web_context_found" if retrieved_context else "web_miss"
 
     return {
+        "query_intent": intent,
         "retrieved_context": retrieved_context,
         "context_sources": context_sources,
         "retrieval_query": search_query,
@@ -508,6 +558,7 @@ def run_web_search_tool(state: AgentState) -> Dict[str, Any]:
         "show_risk_badge": search_domain != "nutrition",
         "suggested_subject": suggested_subject,
         "pending_query": pending_query,
+        "pending_scope": pending_scope,
         "ambiguous_subject": ambiguous_subject,
         "routing_trace": [f"web_search_tool -> {web_outcome} (status={evidence_status})"],
     }

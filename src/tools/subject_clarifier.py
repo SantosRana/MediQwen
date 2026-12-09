@@ -17,6 +17,7 @@ from tools.text_utils import (
     extract_candidate_terms,
     normalize_input_text,
     scaffold_tokens,
+    normalize_expression,
 )
 
 logger = logging.getLogger("mediqwen_clarifier")
@@ -59,13 +60,21 @@ def get_known_kb_conditions(vs: Any) -> List[str]:
     if vs is None or not hasattr(vs, "list_conditions"):
         return []
     try:
+        raw_snapshot = tuple(vs.list_conditions())
+        cached = getattr(vs, "_clarifier_conditions_cache", None)
+        if cached is not None and cached[0] == raw_snapshot:
+            return cached[1]
+
         terms: set[str] = set()
-        for raw in vs.list_conditions():
-            cleaned = str(raw or "").strip().lower()
-            if len(cleaned) >= 4 and cleaned not in NON_TOPIC_WORDS:
-                terms.add(cleaned)
+        for raw in raw_snapshot:
             terms.update(extract_candidate_terms(str(raw or "")))
-        return sorted(terms)
+
+        sorted_terms = sorted(terms)
+        try:
+            setattr(vs, "_clarifier_conditions_cache", (raw_snapshot, sorted_terms))
+        except Exception:
+            pass
+        return sorted_terms
     except Exception as exc:
         logger.debug("Could not read KB condition list for typo check: %s", exc)
         return []
@@ -137,15 +146,8 @@ def harvest_subject_suggestion(
 
 
 def classify_clarification_reply(reply: str) -> str:
-    """
-    Classifies a follow-up reply to a subject clarification prompt using
-    AFFIRMATION_EXPRESSIONS and NEGATION_EXPRESSIONS from config.settings.
-    Returns 'affirmed', 'declined', or 'unrelated'.
-    """
-    cleaned = normalize_input_text(reply).lower()
-    cleaned = re.sub(r"[^a-z0-9'\s]", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
+    """Classifies a follow-up reply to a subject clarification prompt."""
+    cleaned = normalize_expression(reply)
     if cleaned in AFFIRMATION_EXPRESSIONS:
         return "affirmed"
     if cleaned in NEGATION_EXPRESSIONS:

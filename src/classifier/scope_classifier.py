@@ -226,6 +226,18 @@ def _is_dietary_advice_query(q: str) -> bool:
     return True
 
 
+def _has_concrete_topic_tokens(q: str) -> bool:
+    """
+    True when the query contains at least one non-generic, non-scaffold token
+    (e.g., an out-of-KB disease name like 'fabry' or a misspelled condition like 'diabetis').
+    """
+    concrete_tokens = [
+        t for t in scaffold_tokens(q)
+        if t not in NON_TOPIC_WORDS and t not in GENERIC_CLINICAL_TERMS
+    ]
+    return len(concrete_tokens) > 0
+
+
 def _is_elliptical(q: str) -> bool:
     """
     True when a short query contains only scaffold/non-topic words and generic
@@ -234,11 +246,7 @@ def _is_elliptical(q: str) -> bool:
     word_tokens = tokens(q)
     if not word_tokens or len(word_tokens) > FOLLOWUP_MAX_WORDS:
         return False
-    concrete_tokens = [
-        t for t in scaffold_tokens(q)
-        if t not in NON_TOPIC_WORDS and t not in GENERIC_CLINICAL_TERMS
-    ]
-    return len(concrete_tokens) == 0
+    return not _has_concrete_topic_tokens(q)
 
 
 def _subject_is_live(
@@ -336,15 +344,23 @@ def _needs_clarification(
     has_resolved_context: bool,
     has_identifiable_subject: bool,
     is_unresolved_reference: bool,
+    has_concrete_topic: bool,
 ) -> bool:
-    """Structural retrieval boundary check."""
+    """
+    Structural retrieval boundary check.
+
+    Allows explicit out-of-KB conditions (e.g. 'Fabry disease') and misspelled
+    conditions (e.g. 'diabetis') to proceed to retrieval, where fuzzy subject
+    clarification ('Did you mean ...?') or offline/online evidence refusal handles them.
+    Only short-circuits genuinely unanchored queries with no concrete topic tokens.
+    """
     if scope == "OUT_OF_SCOPE":
         return False
     if has_resolved_context:
         return False
     if is_unresolved_reference:
         return True
-    if scope == "MEDICAL" and not has_identifiable_subject:
+    if scope == "MEDICAL" and not has_identifiable_subject and not has_concrete_topic:
         return True
     return False
 
@@ -396,6 +412,7 @@ def classify_scope_with_gate(
     has_identifiable_subject = standalone_subject or (
         subject_live and mentions_active_subject
     )
+    has_concrete_topic = has_identifiable_subject or _has_concrete_topic_tokens(q)
     has_new_subject = standalone_subject and not mentions_active_subject
 
     followup_candidate = detect_followup(
@@ -425,6 +442,7 @@ def classify_scope_with_gate(
             has_resolved_context=has_resolved_context,
             has_identifiable_subject=has_identifiable_subject,
             is_unresolved_reference=unresolved_ref,
+            has_concrete_topic=has_concrete_topic,
         )
 
         overrode = scope != bge_scope

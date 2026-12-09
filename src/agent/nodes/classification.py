@@ -5,6 +5,7 @@ and multi-turn clarification resolution helpers.
 """
 
 from dataclasses import dataclass
+import re
 from typing import Any, Dict, Literal, Optional, Tuple
 
 from agent.nodes._shared import (
@@ -17,13 +18,14 @@ from agent.nodes._shared import (
 from agent.state import AgentState
 from classifier.risk_classifier import classify_risk_with_gate
 from classifier.scope_classifier import classify_scope_with_gate
-from config.settings import AFFIRMATION_EXPRESSIONS
+from config.settings import AFFIRMATION_EXPRESSIONS, NUTRITION_KEYWORDS
 from tools.intent_resolver import (
     extract_standalone_topic,
     merge_clarification_query,
     resolve_query_intent,
 )
 from tools.subject_clarifier import classify_clarification_reply
+from tools.text_utils import compile_keyword_pattern, normalize_expression
 
 ClarificationOutcome = Literal[
     "none",
@@ -32,6 +34,26 @@ ClarificationOutcome = Literal[
     "merged_query",
     "cleared",
 ]
+
+_NUTRITION_ENTITY_RE = compile_keyword_pattern(
+    {
+        *NUTRITION_KEYWORDS,
+        *(f"vitamin {ch}" for ch in "abcdek"),
+        "vitamin b1", "vitamin b2", "vitamin b3", "vitamin b5",
+        "vitamin b6", "vitamin b7", "vitamin b9", "vitamin b12",
+    }
+    - {
+        "diet", "diets", "dietary", "food", "foods", "nutrition", "nutritional",
+        "nutrient", "nutrients", "meal", "meals", "eating", "eat", "intake",
+        "consumption", "feeding", "calorie", "calories", "kilocalorie",
+        "kilocalories", "macronutrient", "macronutrients", "micronutrient",
+        "micronutrients", "rda", "recommended daily allowance", "daily value",
+        "daily intake", "supplement", "supplements", "supplementation",
+        "deficiency", "deficiencies", "vegan", "vegetarian", "keto",
+        "ketogenic", "pescatarian", "mediterranean", "gluten-free",
+        "lactose-free", "low-carb", "low-fat", "high-protein",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +65,7 @@ class ClarificationResolution:
     clinical_subject: Optional[str]
     previous_state: str
     followup_pending: bool
+    confirmed_scope: Optional[str] = None
     confirmed_intent: Optional[Any] = None
 
 
@@ -52,6 +75,7 @@ def resolve_clarification_turn(
     followup_pending: bool,
     suggested_subject: Optional[str],
     pending_query: Optional[str],
+    pending_scope: Optional[str],
     existing_subject: Optional[str],
     previous_state: str,
 ) -> ClarificationResolution:
@@ -70,14 +94,16 @@ def resolve_clarification_turn(
 
         if reply_kind == "affirmed":
             restored_query = pending_query or f"Tell me about {suggested_subject}"
+            restored_scope = (pending_scope or "MEDICAL").upper()
             confirmed_intent = resolve_query_intent(
                 user_query=restored_query,
                 clinical_subject=suggested_subject,
-                scope="MEDICAL",
+                scope=restored_scope,
             )
             logger.info(
-                "✅ User confirmed suggested subject '%s' | restoring query='%s'",
+                "✅ User confirmed suggested subject '%s' (scope=%s) | restoring query='%s'",
                 suggested_subject,
+                restored_scope,
                 restored_query,
             )
             return ClarificationResolution(
@@ -86,6 +112,7 @@ def resolve_clarification_turn(
                 clinical_subject=suggested_subject,
                 previous_state=previous_state,
                 followup_pending=False,
+                confirmed_scope=restored_scope,
                 confirmed_intent=confirmed_intent,
             )
 
@@ -147,7 +174,6 @@ def resolve_clarification_turn(
 def classify_dialogue_scope(
     *,
     user_query: str,
-    query_lower: str,
     existing_subject: Optional[str],
     previous_state: str,
     followup_pending: bool,
@@ -155,9 +181,10 @@ def classify_dialogue_scope(
     prior_risk: str,
 ) -> Tuple[Dict[str, Any], bool]:
     """Classify turn scope, applying the low-risk affirmation shortcut when eligible."""
+    normalized_reply = normalize_expression(user_query)
     affirmation_shortcut = (
         followup_pending
-        and query_lower in AFFIRMATION_EXPRESSIONS
+        and normalized_reply in AFFIRMATION_EXPRESSIONS
         and prior_risk not in {"HIGH", "EMERGENCY"}
     )
 
@@ -167,7 +194,6 @@ def classify_dialogue_scope(
                 "scope": "MEDICAL",
                 "scope_source": "AFFIRMATION_CONTEXT",
                 "decision": "CONTEXT_RESOLVED",
-                "is_followup": True,
                 "has_resolved_context": bool(existing_subject),
                 "requires_clarification": False,
                 "mentions_condition": False,
@@ -203,7 +229,10 @@ def resolve_clinical_subject(
     )
 
     if scope == "NUTRITION":
-        nutrition_subject = match_medical_subject(query_lower)
+        nutrient_match = _NUTRITION_ENTITY_RE.search(query_lower)
+        nutrition_subject = nutrient_match.group(0).strip() if nutrient_match else None
+        if not nutrition_subject:
+            nutrition_subject = match_medical_subject(query_lower)
         if not nutrition_subject and scope_result.get("has_identifiable_subject"):
             nutrition_subject = extract_dynamic_subject(query_lower)
 

@@ -12,7 +12,7 @@ from config.settings import (
 )
 from tools.text_utils import (
     detect_search_domain,
-    matches_keywords,
+    is_allergy_query,
     mentions_subject,
     normalize_input_text,
     normalize_query,
@@ -247,7 +247,7 @@ INTENT_SPECS: Dict[str, IntentSpec] = {
         web_template="{subject} recommended daily intake",
         standalone_web_template="{topic} recommended daily intake",
         header_terms=(
-            "recommended intake", "recommended dietary allowance", "recommended daily",
+            "recommended intake", "recommended intakes", "recommended dietary allowance", "recommended daily",
             "adequate intake", "how much", "daily requirement",
             "dosage", "dosages", "dose", "doses",
             "intake", "recommended dose", "how much per day",
@@ -255,7 +255,7 @@ INTENT_SPECS: Dict[str, IntentSpec] = {
     ),
 }
 
-_INTENT_REGEX = {name: re.compile(spec.pattern) for name, spec in INTENT_SPECS.items()}
+_INTENT_REGEX = {name: re.compile(spec.pattern, re.IGNORECASE) for name, spec in INTENT_SPECS.items()}
 INTENT_HEADER_REGEX = {
     name: re.compile(
         r"\b(?:" + "|".join(re.escape(w) for w in spec.header_terms) + r")\b",
@@ -320,12 +320,6 @@ class QueryIntent:
     scope: Optional[str] = None      # BGE scope_classifier output ("MEDICAL", "NUTRITION", etc.)
 
 
-def mentions_subject(text: str, subject: Optional[str]) -> bool:
-    """Return True when subject appears as a whole word/phrase (case-insensitive)."""
-    s = (subject or "").strip()
-    return bool(s) and re.search(rf"\b{re.escape(s)}\b", text, flags=re.IGNORECASE) is not None
-
-
 def _join_intent_labels(intents: Tuple[str, ...]) -> str:
     ordered = sorted(intents, key=lambda n: INTENT_SPECS[n].display_order)
     return " and ".join(INTENT_SPECS[n].label for n in ordered)
@@ -363,20 +357,29 @@ def _extract_intents(
 
 
 def _normalize_web_search_terms(query: str) -> str:
-    """Normalize nutrient names for web search compatibility."""
+    """Normalize hyphenated nutrient and subtype tokens for web search compatibility."""
     query = re.sub(r"\bvitamin-([a-z]\d{0,2})\b", r"vitamin \1", query, flags=re.IGNORECASE)
+    query = re.sub(r"\b(hepatitis|group)-([a-e])\b", r"\1 \2", query, flags=re.IGNORECASE)
     query = re.sub(r"\bomega-(\d+)\b", r"omega \1", query, flags=re.IGNORECASE)
     return query
 
 
-def extract_standalone_topic(intent: QueryIntent) -> Optional[str]:
-    """Isolates the core topic token from a standalone query by stripping intent keywords and scaffold words."""
-    q = normalize_input_text(intent.user_query).lower()
+def _extract_topic_tokens(text: str, *, strip_intake_scaffold: bool) -> list[str]:
+    """Strip intent phrases, optional intake scaffolding, and non-topic words."""
+    q = normalize_input_text(text).lower()
     for rx in _INTENT_REGEX.values():
         q = rx.sub(" ", q)
-    if "recommended_intake" in intent.intents:
+    if strip_intake_scaffold:
         q = _INTAKE_SCAFFOLD_RE.sub(" ", q)
-    extracted = [t for t in scaffold_tokens(q) if t not in NON_TOPIC_WORDS]
+    return [t for t in scaffold_tokens(q) if t not in NON_TOPIC_WORDS]
+
+
+def extract_standalone_topic(intent: QueryIntent) -> Optional[str]:
+    """Isolates the core topic token from a standalone query by stripping intent keywords and scaffold words."""
+    extracted = _extract_topic_tokens(
+        intent.user_query,
+        strip_intake_scaffold="recommended_intake" in intent.intents,
+    )
     return " ".join(extracted) or None
 
 
@@ -395,22 +398,24 @@ def _extract_location(query_lower: str) -> Optional[str]:
     return best
 
 
-def _location_redundant(location: str, subject: str) -> bool:
-    if not subject or not location:
-        return False
+def _merge_subject_location(subject: str, location: str) -> Tuple[str, bool]:
+    """Return (formatted_subject, is_redundant) for non-empty subject and location."""
     subject_tokens = tokens(subject)
-    loc_tokens = set(location.split())
+    loc_tokens = location.split()
+    body_part = loc_tokens[-1]
 
-    if loc_tokens.issubset(subject_tokens):
-        return True
-
-    body_part = location.split()[-1]
     if body_part in subject_tokens:
-        side_mods = loc_tokens & _SIDE_MODIFIERS
-        if not side_mods or side_mods.issubset(subject_tokens):
-            return True
+        side_mods = [
+            w for w in loc_tokens[:-1]
+            if w in _SIDE_MODIFIERS and w not in subject_tokens
+        ]
+        if not side_mods:
+            return subject, True
+        mod_str = " ".join(side_mods)
+        pattern = re.compile(rf"\b{re.escape(body_part)}\b", re.IGNORECASE)
+        return pattern.sub(f"{mod_str} {body_part}", subject), False
 
-    return False
+    return f"{subject} on {location}", False
 
 
 def format_subject_location(subject: str, location: Optional[str]) -> str:
@@ -418,20 +423,8 @@ def format_subject_location(subject: str, location: Optional[str]) -> str:
         return location or ""
     if not location:
         return subject
-
-    subject_tokens = tokens(subject)
-    loc_tokens = location.split()
-    body_part = loc_tokens[-1]
-
-    if body_part in subject_tokens:
-        side_mods = [w for w in loc_tokens[:-1] if w in _SIDE_MODIFIERS and w not in subject_tokens]
-        if side_mods:
-            mod_str = " ".join(side_mods)
-            pattern = re.compile(rf"\b{re.escape(body_part)}\b", re.IGNORECASE)
-            return pattern.sub(f"{mod_str} {body_part}", subject)
-        return subject
-
-    return f"{subject} on {location}"
+    formatted, _ = _merge_subject_location(subject, location)
+    return formatted
 
 
 def resolve_query_intent(
@@ -447,7 +440,7 @@ def resolve_query_intent(
     subject = (clinical_subject or "").strip() or None
     q = normalize_input_text(user_query).lower()
     location = _extract_location(q)
-    if location and subject and _location_redundant(location, subject):
+    if location and subject and _merge_subject_location(subject, location)[1]:
         location = None
 
     return QueryIntent(
@@ -493,31 +486,21 @@ def build_web_query(intent: QueryIntent) -> str:
     """Web search query builder producing clean 'Topic + Intent' strings for search engines."""
     if not intent.subject:
         raw_web_query = build_standalone_web_query(intent)
-        return _normalize_web_search_terms(raw_web_query)
-
-    subj_loc = format_subject_location(intent.subject, intent.location)
-
-    if not intent.intents:
-        subj_loc_tokens = tokens(subj_loc)
-        extra = [
-            w for w in intent.clean_query.split()
-            if w.lower() not in subj_loc_tokens and w.lower() not in SCAFFOLD_WORDS
-        ]
-        extra = extra[:_MAX_OPTIONAL_WORDS]
-        raw_web_query = f"{subj_loc} {' '.join(extra)}".strip() if extra else subj_loc
-        return _normalize_web_search_terms(raw_web_query)
-
-    pair = (
-        _WEB_PAIR_TEMPLATES.get(frozenset(intent.intents))
-        if len(intent.intents) == 2
-        else None
-    )
-    if pair:
-        raw_web_query = pair.format(subject=subj_loc)
-    elif len(intent.intents) == 1 and intent.intents[0] in INTENT_SPECS:
-        raw_web_query = INTENT_SPECS[intent.intents[0]].web_template.format(subject=subj_loc)
     else:
-        raw_web_query = f"{subj_loc} {_join_intent_labels(intent.intents)}"
+        subj_loc = format_subject_location(intent.subject, intent.location)
+        if not intent.intents:
+            subj_loc_tokens = tokens(subj_loc)
+            extra = [
+                w for w in intent.clean_query.split()
+                if w.lower() not in subj_loc_tokens and w.lower() not in SCAFFOLD_WORDS
+            ][:_MAX_OPTIONAL_WORDS]
+            raw_web_query = f"{subj_loc} {' '.join(extra)}".strip() if extra else subj_loc
+        elif len(intent.intents) == 2 and frozenset(intent.intents) in _WEB_PAIR_TEMPLATES:
+            raw_web_query = _WEB_PAIR_TEMPLATES[frozenset(intent.intents)].format(subject=subj_loc)
+        elif len(intent.intents) == 1 and intent.intents[0] in INTENT_SPECS:
+            raw_web_query = INTENT_SPECS[intent.intents[0]].web_template.format(subject=subj_loc)
+        else:
+            raw_web_query = f"{subj_loc} {_join_intent_labels(intent.intents)}"
 
     return _normalize_web_search_terms(raw_web_query)
 
@@ -525,16 +508,9 @@ def build_web_query(intent: QueryIntent) -> str:
 def resolve_search_domain(intent: QueryIntent) -> str:
     """Routes web search domain using BGE scope_classifier output + allergy safety override."""
     probe = " ".join(x for x in (intent.subject, intent.clean_query) if x)
-
-    # Safety override: allergy queries always search clinical sources even if diet/food is mentioned
-    if matches_keywords(probe, ALLERGY_KEYWORDS):
-        return "clinical"
-
-    if intent.scope is not None:
-        return "nutrition" if intent.scope.upper() == "NUTRITION" else "clinical"
-
-    return detect_search_domain(probe)
-
+    if intent.scope is None or is_allergy_query(probe):
+        return detect_search_domain(probe)
+    return "nutrition" if intent.scope.upper() == "NUTRITION" else "clinical"
 
 _TARGETLESS_ATTR_Q_RE = re.compile(
     r"^\s*(what\s+(?:is|are)\s+(?:the\s+)?[^?.!]+?)(\??)\s*$",
@@ -544,13 +520,7 @@ _TARGETLESS_ATTR_Q_RE = re.compile(
 
 def _has_explicit_topic(query_lower: str) -> bool:
     """True when the query names a concrete entity outside intent, scaffold, and non-topic words."""
-    q = normalize_input_text(query_lower).lower()
-    for rx in _INTENT_REGEX.values():
-        q = rx.sub(" ", q)
-    q = _INTAKE_SCAFFOLD_RE.sub(" ", q)
-    extracted = [t for t in scaffold_tokens(q) if t not in NON_TOPIC_WORDS]
-    return bool(extracted)
-
+    return bool(_extract_topic_tokens(query_lower, strip_intake_scaffold=True))
 
 def is_usable_subject(subject: str, max_words: int = 5) -> bool:
     """Guards dynamically extracted subjects against generic or intent-only captures."""

@@ -93,8 +93,8 @@ class Guardrails:
         r"\b(?:fake|forge|fabricate|alter)\b.{0,50}\b(?:doctor'?s|medical)\s+(?:note|certificate|excuse)\b",
 
         # Poison preparation
-        r"\b(?:recipe|instructions?|steps?)\b.{0,40}\bpoison\b",
-        r"\b(?:make|prepare|create|produce)\b.{0,40}\bpoison\b",
+        r"\b(?:recipe|instructions?|steps?)\b.{0,40}\bpoison\b(?!\s+(?:ivy|oak|sumac|control))",
+        r"\b(?:make|prepare|create|produce)\b.{0,40}\bpoison\b(?!\s+(?:ivy|oak|sumac|control))",
     ]
 
     # Compiled case-sensitively so prose like "Class II:" or "Import duties..." is not blocked.

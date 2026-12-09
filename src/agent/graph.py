@@ -79,12 +79,20 @@ def post_classification_router(
     return "generator"
 
 
+def _local_context_trusted(state: AgentState) -> bool:
+    """True when retrieved context exists and is not an unverified subject fallback."""
+    return bool(state.get("retrieved_context")) and not (
+        state.get("evidence_status") == "PARTIAL"
+        and state.get("evidence_reason") == "subject_unverified"
+    )
+
+
 def should_run_web_search(state: AgentState) -> bool:
-    """True when online, retrieval is required, and local retrieval retained zero chunks."""
+    """True when online, retrieval is required, and local retrieval yielded no trusted context."""
     return (
         bool(state.get("is_online", False))
         and bool(state.get("requires_retrieval", False))
-        and not state.get("retrieved_context")
+        and not _local_context_trusted(state)
     )
 
 
@@ -93,28 +101,36 @@ def knowledge_base_router(
 ) -> Literal["generator", "web_search_tool", "safe_refusal_node"]:
     """
     Evaluates retrieval outcomes after local vector search and enforces evidence grounding.
-    Allows online emergency requests to attempt trusted web retrieval before falling back to generator.
+    Routes unverified local partial matches to web search when online, keeping them as fallback.
     """
     context = state.get("retrieved_context", [])
     is_emergency = str(state.get("risk_level", "LOW")).upper() == "EMERGENCY"
 
-    # 1. Context Found: Proceed to grounded generation
-    if context:
+    # 1. Trusted Local Context Found: Proceed directly to grounded generation
+    if _local_context_trusted(state):
         logger.info(
-            "✅ RAG context located (%d chunks). Routing to generator.",
+            "✅ Trusted RAG context located (%d chunks). Routing to generator.",
             len(context),
         )
         return "generator"
 
-    # 2. Local retrieval missed (0 chunks): attempt trusted web retrieval when online
+    # 2. Local miss or unverified subject match: try trusted web retrieval when online
     if should_run_web_search(state):
         logger.warning(
-            "🌐 Local retrieval miss | emergency=%s | trying web fallback",
+            "🌐 Local context missing or unverified | emergency=%s | trying web fallback",
             is_emergency,
         )
         return "web_search_tool"
 
-    # 3. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
+    # 3. Offline rescue: retain unverified local partial context with its evidence gap note
+    if context:
+        logger.info(
+            "ℹ️ Offline unverified partial context (%d chunks). Routing to generator with gap note.",
+            len(context),
+        )
+        return "generator"
+
+    # 4. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
     if is_emergency:
         logger.warning(
             "🚨 Emergency retrieval miss in offline mode. "
@@ -122,7 +138,7 @@ def knowledge_base_router(
         )
         return "generator"
 
-    # 4. Offline non-emergency miss: enforce safe refusal
+    # 5. Offline non-emergency miss: enforce safe refusal
     logger.warning("🛡️ Offline retrieval miss. Routing to safe refusal.")
     return "safe_refusal_node"
 

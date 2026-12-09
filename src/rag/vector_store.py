@@ -23,6 +23,7 @@ from config.settings import (
 from models.embeddings import get_shared_embeddings
 from dataclasses import asdict
 from rag.knowledge_base import MedicalChunk
+from tools.text_utils import content_tokens as _content_tokens, stem as _stem
 
 logger = logging.getLogger(__name__)
 
@@ -38,36 +39,6 @@ class RetrievalError(RuntimeError):
 # condition/title metadata. Question words and generic medical words (symptoms,
 # treatment, ...) can never establish that match. Tune _GENERIC_WORDS as needed.
 _SUBJECT_FIELDS = ("condition", "title")  # metadata fields that name what a chunk is about
-
-_GENERIC_WORDS = {
-    # question / filler words
-    "what", "which", "who", "whom", "when", "where", "why", "how", "is", "are", "was", "were",
-    "be", "been", "am", "do", "does", "did", "can", "could", "should", "would", "will", "may",
-    "might", "i", "me", "my", "we", "you", "your", "he", "she", "it", "they", "them", "a", "an",
-    "the", "of", "in", "on", "at", "to", "for", "with", "by", "from", "about", "and", "or", "if",
-    "this", "that", "these", "those", "have", "has", "had", "get", "got", "tell", "please", "any",
-    "some", "there", "know", "explain", "give", "list", "available", "option", "options",
-    # generic medical words
-    "symptom", "sign", "cause", "treatment", "treat", "therapy", "prevention", "prevent",
-    "diagnosis", "diagnose", "management", "manage", "risk", "factor", "complication",
-    "overview", "guidance", "information", "info", "advice", "help", "medicine", "medication",
-    "drug", "condition", "disease", "disorder", "syndrome", "infection", "illness", "problem",
-    "pain", "health", "care", "doctor", "patient", "type",
-}
-
-
-def _stem(token: str) -> str:
-    """Tiny plural fold applied to both sides, so it only needs to be consistent."""
-    return token[:-1] if len(token) > 3 and token.endswith("s") and not token.endswith("ss") else token
-
-
-_GENERIC = {_stem(w) for w in _GENERIC_WORDS}
-
-
-def _content_tokens(text: str) -> Set[str]:
-    """Meaningful (non-generic) tokens of a text."""
-    tokens = {_stem(t) for t in re.findall(r"\w+", (text or "").lower())}
-    return {t for t in tokens if t not in _GENERIC and (len(t) > 1 or t.isdigit())}
 
 
 def _first_row(result: Dict[str, Any], key: str) -> list:
@@ -162,6 +133,7 @@ class MedicalVectorStore:
             self.bm25_tokens: List[Set[str]] = tokens      # stemmed token set per chunk (overlap checks)
             self.bm25_subjects: List[Set[str]] = subjects  # non-generic tokens of condition/title per chunk
             self.bm25_conditions: List[str] = sorted(conditions)     # unique condition/title strings
+            self._bm25_dirty: bool = False
 
     def _reset_bm25(self) -> None:
         self._set_bm25(None, [], [], [], [])
@@ -172,8 +144,14 @@ class MedicalVectorStore:
         with self._rebuild_lock:
             self._build_and_publish_bm25()
             
+    def _ensure_bm25_fresh(self) -> None:
+        """Rebuild BM25 lazily if documents were added since the last build."""
+        if getattr(self, "_bm25_dirty", False):
+            self._rebuild_bm25_index()
+            
     def list_conditions(self) -> List[str]:
         """Return sorted distinct condition/title strings cached from the vector store."""
+        self._ensure_bm25_fresh()
         with self._bm25_lock:
             return list(self.bm25_conditions)
 
@@ -228,6 +206,8 @@ class MedicalVectorStore:
         a word appears in the chunk's condition/title, which is what lets a lexical hit
         enter the pool without vector support.
         """
+        self._ensure_bm25_fresh()
+
         # Snapshot once. Rebuilds replace whole structures (never mutate them), so a snapshot
         # is always internally consistent even if a rebuild finishes mid-search.
         with self._bm25_lock:

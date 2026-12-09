@@ -88,7 +88,6 @@ PRONOUN_RE = re.compile(
 
 # ---------------------------------------------------------------------------
 # Intent Keywords for Web Search Scoping
-# ---------------------------------------------------------------------------
 ALLERGY_KEYWORDS: FrozenSet[str] = frozenset({
     # Allergy terminology
     "allergy", "allergies", "allergic", "allergen", "allergens",
@@ -115,9 +114,7 @@ ALLERGY_KEYWORDS: FrozenSet[str] = frozenset({
     "stings", "venom",
 
     # Other allergy-related conditions
-    "hay fever", "allergic rhinitis",
-    "food allergy", "contact allergy",
-    "drug allergy", "seasonal allergy",
+    "hay fever",
 })
 
 NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
@@ -128,20 +125,16 @@ NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
     "meal", "meals", "eating", "eat",
     "intake", "consumption", "feeding",
 
-    # Vitamins
+    # Vitamins & minerals
     "vitamin", "vitamins",
     "multivitamin", "multivitamins",
-    "vitamin a", "vitamin b", "vitamin c",
-    "vitamin d", "vitamin e", "vitamin k",
     "folate", "folic acid",
-
-    # Minerals
     "mineral", "minerals",
     "magnesium", "calcium", "iron",
     "zinc", "potassium", "sodium",
     "selenium", "iodine", "phosphorus",
 
-    # Macronutrients
+    # Macronutrients & specific nutrients
     "protein", "proteins",
     "carbohydrate", "carbohydrates",
     "carb", "carbs",
@@ -149,8 +142,6 @@ NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
     "fiber", "fibers", "fibre", "fibres",
     "sugar", "sugars",
     "starch", "starches",
-
-    # Specific nutrients
     "omega-3", "omega 3", "omega3",
     "omega-6", "omega 6", "omega6",
     "amino acid", "amino acids",
@@ -158,15 +149,13 @@ NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
     "probiotic", "probiotics",
     "prebiotic", "prebiotics",
 
-    # Dietary measurements
+    # Dietary measurements & supplements
     "calorie", "calories",
     "kilocalorie", "kilocalories",
     "macronutrient", "macronutrients",
     "micronutrient", "micronutrients",
     "rda", "recommended daily allowance",
     "daily value", "daily intake",
-
-    # Supplements
     "supplement", "supplements",
     "supplementation", "deficiency",
     "deficiencies",
@@ -176,8 +165,6 @@ NUTRITION_KEYWORDS: FrozenSet[str] = frozenset({
     "keto", "ketogenic",
     "pescatarian", "mediterranean",
     "gluten-free", "lactose-free",
-    "low-carb", "low-fat",
-    "high-protein",
 })
 
 # ---------------------------------------------------------------------------
@@ -256,12 +243,14 @@ STOPWORDS: FrozenSet[str] = frozenset({
     "into", "over", "after", "this", "that", "these", "those",
 })
 
-# Unified set of non-entity words, generic condition labels, container nouns,
-# predicate modifiers/verbs, and stopwords that must not be treated as topics.
-NON_TOPIC_WORDS: FrozenSet[str] = STOPWORDS | frozenset({
-    # Generic metadata/condition labels
+# Whole-string metadata labels excluded during KB candidate extraction
+GENERIC_METADATA_LABELS: FrozenSet[str] = frozenset({
     "general health",
     "general medicine",
+})
+
+# Token-level non-entity words, container nouns, predicate modifiers & stopwords
+NON_TOPIC_WORDS: FrozenSet[str] = STOPWORDS | frozenset({
     "unknown",
     "overview",
     "notes",
@@ -272,7 +261,6 @@ NON_TOPIC_WORDS: FrozenSet[str] = STOPWORDS | frozenset({
     "kind", "kinds",
     "thing", "things",
     "detail", "details",
-    "info", "information",
     "advice", "help",
     "step", "steps",
     # Non-entity predicates, qualifiers & action verbs
@@ -413,6 +401,30 @@ MEDICAL_SUBJECT_PATTERNS: Tuple[Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE) for p in _RAW_MEDICAL_SUBJECT_PATTERNS
 )
 
+# True clinical synonym groups for bidirectional subject matching in evidence validation.
+# Keep distinct conditions (e.g., angina vs. hypertension, IBS vs. Crohn's) separate.
+SUBJECT_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    ("tuberculosis", "tb"),
+    ("heart attack", "myocardial infarction"),
+    ("flu", "influenza"),
+    ("ibs", "irritable bowel syndrome"),
+    ("hives", "urticaria"),
+    ("hypertension", "high blood pressure"),
+    ("gerd", "acid reflux", "heartburn"),
+    ("uti", "urinary tract infection"),
+    ("dvt", "deep vein thrombosis"),
+    ("ptsd", "post-traumatic stress", "post-traumatic stress disorder"),
+    ("pink eye", "conjunctivitis"),
+    ("mono", "mononucleosis"),
+    ("shingles", "herpes zoster"),
+    ("chickenpox", "varicella"),
+)
+
+SUBJECT_ALIASES: Dict[str, Tuple[str, ...]] = {
+    term: tuple(alias for alias in group if alias != term)
+    for group in SUBJECT_ALIAS_GROUPS
+    for term in group
+}
 
 def match_medical_subject(text: str) -> Optional[str]:
     """Return the earliest medical subject match (breaking ties by longest span)."""
@@ -478,7 +490,7 @@ DYNAMIC_SUBJECT_PATTERNS: Tuple[Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bwhat\s+is\s+([^?.!,]+)",
+        r"\bwhat\s+is\s+([^?.!,]+?)(?:\s+\b(?:and|but|or)\b|[?.!,]|$)",
         re.IGNORECASE,
     ),
 )

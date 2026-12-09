@@ -21,6 +21,7 @@ class FakeIntent:
     subject: Optional[str] = None
     user_query: str = ""
     clean_query: str = ""
+    scope: str = "MEDICAL"
 
     def __post_init__(self):
         if not self.user_query and self.clean_query:
@@ -104,14 +105,15 @@ def test_partial_when_one_requested_intent_is_missing():
     assert kept[0].metadata["section_header"] == "Causes"
 
 
-def test_explicit_intent_with_no_matching_headers_returns_empty_partial():
+def test_explicit_intent_with_no_matching_headers_preserves_subject_partial():
     docs = [
         FakeDoc("Urticaria causes itchy wheals.", {"condition": "Urticaria", "section_header": "Symptoms"}),
     ]
     kept, status, reason = validate_evidence(
         docs, FakeIntent(intents=["treatment"], subject="urticaria")
     )
-    assert kept == []
+    assert len(kept) == 1
+    assert kept[0].metadata["section_header"] == "Symptoms"
     assert status == PARTIAL
     assert reason == "no_evidence_for:treatment"
 
@@ -125,6 +127,21 @@ def test_body_only_alias_or_web_chunk_returns_partial_subject_unverified():
     ]
     kept, status, reason = validate_evidence(
         docs, FakeIntent(intents=["treatment"], subject="urticaria")
+    )
+    assert len(kept) == 1
+    assert status == PARTIAL
+    assert reason == "subject_unverified"
+
+
+def test_partial_metadata_anchor_with_remaining_tokens_in_body_is_subject_unverified():
+    docs = [
+        FakeDoc(
+            page_content="This bronchitis is chronic and causes persistent airway inflammation.",
+            metadata={"condition": "Bronchitis", "title": "Respiratory Conditions", "section_header": "Overview"},
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs, FakeIntent(intents=["overview"], subject="chronic bronchitis")
     )
     assert len(kept) == 1
     assert status == PARTIAL
@@ -185,14 +202,15 @@ def test_recommended_intake_intent_matches_intake_headers():
         docs,
         FakeIntent(
             intents=["recommended_intake"],
-            subject=None,
+            subject="vitamin d",
             user_query="How much vitamin D do I need per day?",
         ),
     )
     assert status == SUFFICIENT
     assert reason == "ok"
     assert len(kept) == 1
-    
+
+
 def test_subject_in_section_header_only_stays_partial_subject_unverified():
     docs = [
         FakeDoc(
@@ -210,3 +228,16 @@ def test_subject_in_section_header_only_stays_partial_subject_unverified():
     assert len(kept) == 1
     assert status == PARTIAL
     assert reason == "subject_unverified"
+
+
+def test_three_requested_intents_with_two_available_identifies_missing_intent():
+    docs = [
+        FakeDoc("Urticaria causes itchy wheals.", {"condition": "Urticaria", "section_header": "Symptoms"}),
+        FakeDoc("Urticaria triggers include medications.", {"condition": "Urticaria", "section_header": "Causes"}),
+    ]
+    kept, status, reason = validate_evidence(
+        docs, FakeIntent(intents=["symptoms", "causes", "treatment"], subject="urticaria")
+    )
+    assert len(kept) == 2
+    assert status == PARTIAL
+    assert reason == "no_evidence_for:treatment"

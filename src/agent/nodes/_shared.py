@@ -23,7 +23,7 @@ from safety.guardrails import Guardrails
 from tools.intent_resolver import is_usable_subject
 from tools.web_scraper import MedicalWebScraper
 
-logger = logging.getLogger("medigemma_nodes")
+logger = logging.getLogger("mediqwen_nodes")
 
 
 @lru_cache(maxsize=1)

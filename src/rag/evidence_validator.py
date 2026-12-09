@@ -5,19 +5,24 @@ Evidence validation between hybrid retrieval and generation (MediQwen).
 
 import logging
 import re
-from typing import Any, List, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
+from config.settings import SUBJECT_ALIASES
 from tools.intent_resolver import (
     INTENT_HEADER_REGEX,
     QueryIntent,
     extract_standalone_topic,
 )
-from tools.text_utils import content_tokens
+from tools.text_utils import (
+    GENERIC_QUALIFIERS,
+    mentions_subject,
+    scaffold_tokens,
+    stem,
+)
 
 logger = logging.getLogger("mediqwen_evidence")
 
 SUFFICIENT, PARTIAL, INSUFFICIENT = "SUFFICIENT", "PARTIAL", "INSUFFICIENT"
-
 
 _OVERVIEW_RX = re.compile(
     r"\b(?:" + "|".join(
@@ -30,31 +35,98 @@ _OVERVIEW_RX = re.compile(
 )
 
 _HEADER_RX = {**INTENT_HEADER_REGEX, "overview": _OVERVIEW_RX}
-
 _NORM_SPACE_RE = re.compile(r"[^a-z0-9]+")
-
 _NUTRITION_SCOPES = frozenset({"NUTRITION"})
-_CLINICAL_SCOPES = frozenset({"MEDICAL", "CLINICAL", "MULTIMODAL"})
+_CLINICAL_QUALIFIERS = frozenset({
+    "chronic", "acute", "severe", "mild", "recurrent", "early", "late",
+})
+_GENERIC_QUALIFIERS = frozenset(stem(w) for w in GENERIC_QUALIFIERS)
+
 
 def _normalize_phrase(text: str) -> str:
     return _NORM_SPACE_RE.sub(" ", (text or "").lower()).strip()
 
 
-def _phrase_in_body(topic: str, body: str) -> bool:
-    norm_topic = _normalize_phrase(topic)
-    if not norm_topic:
-        return False
-    norm_body = _normalize_phrase(body)
-    return bool(re.search(rf"\b{re.escape(norm_topic)}\b", norm_body))
-
-def _nutrition_subject_match(want: set[str], named: set[str], body: set[str]) -> bool:
-    """Allow title-anchored descriptive coverage for nutrition topics."""
-    return bool(want & named) and want <= (named | body)
+def _toks(text: str) -> set[str]:
+    return {stem(t) for t in scaffold_tokens(text)}
 
 
-def _medical_subject_match(want: set[str], named: set[str], body: set[str]) -> bool:
-    """Require title-anchored coverage for medical topics."""
-    return bool(want & named) and want <= (named | body)
+def _expand_topic_aliases(topic: str) -> List[str]:
+    norm = _normalize_phrase(topic)
+    if not norm:
+        return []
+    return [norm, *SUBJECT_ALIASES.get(norm, ())]
+
+
+def build_evidence_note(status: str, reason: str) -> Optional[str]:
+    """Map validation status and reason codes to clear, non-jargon LLM instructions."""
+    if status == INSUFFICIENT:
+        return (
+            "The retrieved documents did not provide sufficient evidence "
+            "for the requested subject. Avoid presenting unsupported "
+            "information as established fact."
+        )
+    if status == "DISABLED":
+        return (
+            "Evidence validation is disabled. Retrieved documents have not "
+            "been checked for subject and intent coverage."
+        )
+    if status != PARTIAL:
+        return None
+
+    if reason == "subject_unverified":
+        return (
+            "The retrieved documents may describe a related but different condition; "
+            "say the exact condition was not verified and do not fill gaps from general "
+            "medical knowledge."
+        )
+    if reason.startswith("no_evidence_for:"):
+        missing = reason.split(":", 1)[1].replace("_", " ").replace(",", ", ")
+        return (
+            f"No retrieved section covers: {missing}. "
+            "Answer only aspects supported by the approved context, clearly state "
+            "which requested aspects are not covered, and do not fill gaps from "
+            "general medical knowledge."
+        )
+    return (
+        f"Partial evidence ({reason}). "
+        "Answer only aspects supported by the approved context and do not fill "
+        "gaps from general medical knowledge."
+    )
+
+
+def _score_topic_match(
+    topic_variant: str,
+    cond_toks: set[str],
+    title_toks: set[str],
+    named: set[str],
+    doc_quals: set[str],
+    norm_body: str,
+    body_text: str,
+    scope: str,
+) -> int:
+    want = _toks(topic_variant)
+    core = want - _CLINICAL_QUALIFIERS - _GENERIC_QUALIFIERS
+    want_quals = want & _CLINICAL_QUALIFIERS
+    qualifier_conflict = bool(
+        want_quals and doc_quals and want_quals.isdisjoint(doc_quals)
+    )
+
+    if not want or qualifier_conflict:
+        return 0
+    if not core:
+        return 2 if want in (cond_toks, title_toks) else 0
+    if want <= named:
+        return 2
+    if (
+        mentions_subject(norm_body, topic_variant)
+        or (want - _CLINICAL_QUALIFIERS) <= named
+    ):
+        return 1
+    if scope in _NUTRITION_SCOPES:
+        return int(bool(want & named) and want <= (named | _toks(body_text)))
+    return 0
+
 
 def validate_evidence(
     docs: Sequence[Any],
@@ -70,8 +142,14 @@ def validate_evidence(
     raw_wanted = list(intent.intents or [])
     explicit_intent = bool(raw_wanted)
     wanted = raw_wanted if explicit_intent else ["overview"]
-    topic = intent.subject or extract_standalone_topic(intent) or ""
-    want = content_tokens(topic)
+    topic = (intent.subject or extract_standalone_topic(intent) or "").strip()
+    if not topic:
+        return [], INSUFFICIENT, "no_subject"
+
+    topic_variants = _expand_topic_aliases(topic)
+    if not topic_variants:
+        return [], INSUFFICIENT, "subject_mismatch"
+
     scope = str(getattr(intent, "scope", "") or "").upper()
 
     items = []  # (doc, subject_rank, intents matched by section_header)
@@ -80,25 +158,26 @@ def validate_evidence(
         condition = meta.get("condition", "")
         title = meta.get("title", "")
         header = meta.get("section_header", "") or ""
-        named = content_tokens(f"{condition} {title}")
+        cond_toks = _toks(condition)
+        title_toks = _toks(title)
+        named = cond_toks | title_toks
+        doc_quals = named & _CLINICAL_QUALIFIERS
         body_text = getattr(doc, "page_content", "") or ""
+        norm_body = _normalize_phrase(body_text)
 
-        if not topic:
-            rank = 1
-        elif not want:
-            rank = 0
-        elif want <= named:
-            rank = 2
-        elif _phrase_in_body(topic, body_text):
-            rank = 1
-        else:
-            body = content_tokens(body_text)
-            if scope in _NUTRITION_SCOPES:
-                rank = int(_nutrition_subject_match(want, named, body))
-            elif scope in _CLINICAL_SCOPES:
-                rank = int(_medical_subject_match(want, named, body))
-            else:
-                rank = 0
+        rank = max(
+            _score_topic_match(
+                variant,
+                cond_toks,
+                title_toks,
+                named,
+                doc_quals,
+                norm_body,
+                body_text,
+                scope,
+            )
+            for variant in topic_variants
+        )
 
         if rank:
             matched = {
@@ -118,16 +197,21 @@ def validate_evidence(
         range(len(items)),
         key=lambda n: (-items[n][1], -len(items[n][2]), _is_filler(n)),
     )
+
+    # Select documents by requested intent first.
     picked: List[int] = []
-
     for name in wanted:
-        n = next((n for n in order if name in items[n][2] and n not in picked), None)
-        if n is not None:
-            picked.append(n)
+        matching = [
+            n for n in order
+            if name in items[n][2] and n not in picked
+        ]
+        if matching:
+            picked.append(matching[0])
 
+    # Preserve relevant subject-matched context when no requested
+    # intent section was found, or backfill without diluting explicit intents.
     if explicit_intent:
         picked += [n for n in order if items[n][2] and n not in picked]
-        # Preserve subject-matched evidence when no requested intent has a matching section header.
         if not picked:
             picked = order[:keep]
     else:
@@ -136,18 +220,25 @@ def validate_evidence(
     selected_indices = picked[:keep]
     kept = [items[n][0] for n in selected_indices]
 
-    strong = [items[n][2] for n in selected_indices if items[n][1] == 2]
-    covered = set().union(*strong) if strong else set()
-    gaps = [i for i in wanted if i not in covered]
+    # Track subject verification separately from intent coverage.
+    strong_docs = [
+        items[n] for n in selected_indices
+        if items[n][1] == 2
+    ]
 
-    if not kept:
-        status, reason = PARTIAL, "no_evidence_for:" + ",".join(wanted)
-    elif gaps:
-        status, reason = PARTIAL, "no_evidence_for:" + ",".join(gaps)
-    elif not strong:
+    if not strong_docs:
         status, reason = PARTIAL, "subject_unverified"
     else:
-        status, reason = SUFFICIENT, "ok"
+        covered = set().union(
+            *(matched for _, _, matched in strong_docs)
+        )
+        gaps = [name for name in wanted if name not in covered]
+        if gaps:
+            status = PARTIAL
+            reason = "no_evidence_for:" + ",".join(gaps)
+        else:
+            status = SUFFICIENT
+            reason = "ok"
 
     logger.info(
         "Evidence %s (%s) | kept %d of %d retrieved",

@@ -16,7 +16,7 @@ from agent.nodes.classification import (
 )
 from agent.state import AgentState
 from config.settings import CASUAL_ACK_RE, CONTINUATION_PATTERNS
-from tools.intent_resolver import resolve_query_intent
+from tools.intent_resolver import extract_standalone_topic, resolve_query_intent
 
 
 def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
@@ -144,6 +144,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "active_skill": None,
             "suggested_subject": None,
             "pending_query": None,
+            "pending_scope": None,
             "ambiguous_subject": False,
         }
 
@@ -152,27 +153,31 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     # =============================================================
     suggested_subject = (state.get("suggested_subject") or "").strip() or None
     pending_query = (state.get("pending_query") or "").strip() or None
+    pending_scope = (state.get("pending_scope") or "").strip() or None
 
     clarification = resolve_clarification_turn(
         user_query=user_query,
         followup_pending=followup_pending_in,
         suggested_subject=suggested_subject,
         pending_query=pending_query,
+        pending_scope=pending_scope,
         existing_subject=existing_subject,
         previous_state=previous_state,
     )
 
     if clarification.outcome == "affirmed_subject":
+        confirmed_scope = clarification.confirmed_scope or "MEDICAL"
         return {
             "is_safe": True,
             "dialog_state": "clinical",
-            "scope": "MEDICAL",
+            "scope": confirmed_scope,
             "scope_source": "USER_CLARIFICATION_CONFIRMED",
             "decision": "HIGH_CONFIDENCE",
             "requires_retrieval": True,
             "clinical_subject": clarification.clinical_subject,
             "suggested_subject": None,
             "pending_query": None,
+            "pending_scope": None,
             "ambiguous_subject": False,
             "followup_pending": False,
             "is_affirmation_response": False,
@@ -184,7 +189,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "process_image": False,
             "active_skill": None,
             "routing_trace": [
-                f"dialogue_mgr -> confirmed_subject({clarification.clinical_subject}) -> classifier"
+                f"dialogue_mgr -> confirmed_subject({clarification.clinical_subject}, scope={confirmed_scope}) -> classifier"
             ],
         }
 
@@ -201,6 +206,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "clinical_subject": None,
             "suggested_subject": None,
             "pending_query": None,
+            "pending_scope": None,
             "ambiguous_subject": False,
             "followup_pending": False,
             "is_affirmation_response": True,
@@ -229,7 +235,6 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     prior_risk = str(state.get("risk_level") or "LOW").upper().strip()
     scope_result, affirmation_shortcut = classify_dialogue_scope(
         user_query=user_query,
-        query_lower=query_lower,
         existing_subject=existing_subject,
         previous_state=previous_state,
         followup_pending=followup_pending_in,
@@ -241,15 +246,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
     scope_source = scope_result["scope_source"]
     scope_debug = scope_result
 
-    # =============================================================
-    # STEP 2.5 — STRUCTURAL RETRIEVAL / CLARIFICATION GUARD
-    # =============================================================
-    if scope_result.get("requires_clarification"):
-        logger.info(
-            "❓ Scope gate requires clarification (%s): '%s'",
-            scope_source,
-            user_query,
-        )
+    def _clarification_response(source_tag: str) -> Dict[str, Any]:
         clarify_prompt = (
             "Could you specify which medication, symptom, or medical condition you are asking about?"
             if scope == "MEDICAL"
@@ -259,7 +256,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "is_safe": True,
             "dialog_state": "clinical",
             "scope": scope,
-            "scope_source": scope_source,
+            "scope_source": source_tag,
             "decision": "CLARIFICATION_REQUIRED",
             "requires_retrieval": False,
             "clinical_subject": None,
@@ -274,9 +271,21 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
             "active_skill": None,
             "suggested_subject": None,
             "pending_query": user_query,
+            "pending_scope": scope,
             "ambiguous_subject": False,
-            "routing_trace": [f"dialogue_mgr -> clarify({scope_source})"],
+            "routing_trace": [f"dialogue_mgr -> clarify({source_tag})"],
         }
+
+    # =============================================================
+    # STEP 2.5 — STRUCTURAL RETRIEVAL / CLARIFICATION GUARD
+    # =============================================================
+    if scope_result.get("requires_clarification"):
+        logger.info(
+            "❓ Scope gate requires clarification (%s): '%s'",
+            scope_source,
+            user_query,
+        )
+        return _clarification_response(scope_source)
 
     # =============================================================
     # STEP 3 — CLINICAL SUBJECT MEMORY / EXTRACTION
@@ -297,8 +306,16 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         clinical_subject=clinical_subject,
         scope=scope,
     )
+    effective_subject = clinical_subject or extract_standalone_topic(query_intent)
+    if scope in {"MEDICAL", "NUTRITION"} and not effective_subject:
+        logger.info(
+            "❓ Clinical/nutrition turn lacks an identifiable subject -> requesting clarification: '%s'",
+            user_query,
+        )
+        return _clarification_response("NO_SUBJECT_CLARIFY")
+
     has_retrieval_intent = bool(query_intent.intents) and bool(
-        clinical_subject or scope_result.get("has_identifiable_subject")
+        effective_subject or scope_result.get("has_identifiable_subject")
     )
 
     # =============================================================
@@ -388,6 +405,7 @@ def run_dialogue_manager(state: AgentState) -> Dict[str, Any]:
         "active_skill": None,
         "suggested_subject": None,
         "pending_query": None,
+        "pending_scope": None,
         "ambiguous_subject": False,
         "routing_trace": [
             f"dialogue_mgr: scope={scope} (source={scope_source}) | state={current_state} | retrieval={requires_retrieval} | subject={clinical_subject}"
