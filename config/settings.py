@@ -51,6 +51,7 @@ WEB_SEARCH_MAX_RESULTS = 4
 WEB_EVIDENCE_KEEP_K = 4
 WEB_FALLBACK_TOP_K = 3
 MIN_CHUNK_CHARS = 120
+MAX_CONTEXT_CHARS = 6500
 
 # Single source of truth for trusted web domains, authority scores, and scopes.
 TRUSTED_WEB_SOURCES: Dict[str, Dict[str, Any]] = {

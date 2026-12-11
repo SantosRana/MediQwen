@@ -102,9 +102,11 @@ def knowledge_base_router(
     """
     Evaluates retrieval outcomes after local vector search and enforces evidence grounding.
     Routes unverified local partial matches to web search when online, keeping them as fallback.
+    Multimodal triage turns degrade gracefully to Stage 2 VLM inspection when retrieval misses.
     """
     context = state.get("retrieved_context", [])
     is_emergency = str(state.get("risk_level", "LOW")).upper() == "EMERGENCY"
+    is_multimodal = state.get("dialog_state") == "multimodal_triage"
 
     # 1. Trusted Local Context Found: Proceed directly to grounded generation
     if _local_context_trusted(state):
@@ -130,7 +132,14 @@ def knowledge_base_router(
         )
         return "generator"
 
-    # 4. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
+    # 4. Multimodal triage fallback: VLM inspects the uploaded medical image directly
+    if is_multimodal:
+        logger.info(
+            "📸 Multimodal retrieval miss -> Routing to Stage 2 VLM visual triage."
+        )
+        return "generator"
+
+    # 5. Offline emergency: no web fallback is possible. Route to emergency generator fallback.
     if is_emergency:
         logger.warning(
             "🚨 Emergency retrieval miss in offline mode. "
@@ -138,7 +147,7 @@ def knowledge_base_router(
         )
         return "generator"
 
-    # 5. Offline non-emergency miss: enforce safe refusal
+    # 6. Offline non-emergency text miss: enforce safe refusal
     logger.warning("🛡️ Offline retrieval miss. Routing to safe refusal.")
     return "safe_refusal_node"
 
@@ -146,11 +155,18 @@ def knowledge_base_router(
 def web_search_validation_router(
     state: AgentState,
 ) -> Literal["generator", "safe_refusal_node"]:
-    """Route after web retrieval validation while preserving emergency-safe handling."""
+    """Route after web retrieval validation while preserving multimodal and emergency handling."""
     context = state.get("retrieved_context", [])
     is_emergency = str(state.get("risk_level", "LOW")).upper() == "EMERGENCY"
+    is_multimodal = state.get("dialog_state") == "multimodal_triage"
 
     if context:
+        return "generator"
+
+    if is_multimodal:
+        logger.info(
+            "📸 Multimodal web retrieval miss -> Routing to Stage 2 VLM visual triage."
+        )
         return "generator"
 
     if is_emergency:
@@ -166,11 +182,17 @@ def web_search_validation_router(
 
 def post_visual_extraction_router(
     state: AgentState,
-) -> Literal["retriever", "generator"]:
-    """Route after visual subject extraction based on image validation status and retrieval requirements."""
-    if state.get("image_validation_status") == "non_medical" or not state.get("requires_retrieval", False):
+) -> Literal["safe_refusal_node", "retriever", "generator"]:
+    """Route after visual subject extraction based on image validation and retrieval requirements."""
+    if state.get("image_validation_status") == "non_medical":
+        logger.info("🚫 Non-medical image detected -> Direct Safe Refusal")
+        return "safe_refusal_node"
+
+    if not state.get("requires_retrieval", False):
+        logger.info("📸 Visual observation without retrieval -> Stage 2 Generator")
         return "generator"
 
+    logger.info("🔎 Multimodal retrieval required -> Retriever")
     return "retriever"
 
 

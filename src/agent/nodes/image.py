@@ -19,6 +19,7 @@ from config.settings import (
     OLLAMA_VISUAL_MAX_TOKENS,
     OLLAMA_VISUAL_TIMEOUT,
 )
+from tools.multimodal_intent import should_retrieve_multimodal
 
 
 def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
@@ -69,16 +70,24 @@ def run_multimodal_processing(state: AgentState) -> Dict[str, Any]:
 
 
 def run_visual_subject_extraction(state: AgentState) -> Dict[str, Any]:
-    """Extract a tentative visual subject before clinical retrieval (Stage 1 Pass)."""
+    """
+    Stage 1 Visual Subject Extraction:
+    - Validates whether the image is medical (refuses directly only when confidently non-medical).
+    - Records the visible medical finding in tentative_subject without overwriting it.
+    - Delegates retrieval decision and subject priority to should_retrieve_multimodal().
+    """
     logger.info("=== [Node: Visual Subject Extraction (Stage 1)] ===")
 
-    # 1. Guard Clause: Skip visual extraction if conditions are not met
     if (
         state.get("dialog_state") != "multimodal_triage"
         or not state.get("processed_image_payload")
     ):
         logger.info("⏩ Skipping visual subject extraction (non-guidance turn or missing payload).")
         return {}
+
+    user_query = state.get("user_query", "").strip()
+    live_subject = state.get("clinical_subject")
+    scope = state.get("scope") or "MULTIMODAL"
 
     image_payload = state["processed_image_payload"]
     clean_base64 = (
@@ -173,10 +182,11 @@ Rules:
         subject = subject.strip().lower()
         latency_ms = (time.perf_counter() - start) * 1000
 
-        # Case A: Confidently Non-Medical Image
-        if subject in {"non_medical", "non-medical", "not_medical"}:
+        # Case A: Confidently Non-Medical Image -> Direct Safe Refusal
+        if subject in {"non_medical", "non-medical", "not_medical"} and confidence in {"high", "medium"}:
             logger.info(
-                "🚫 Confident non-medical image detected (%.1f ms). Halting retrieval.",
+                "🚫 Confident non-medical image detected (confidence=%s, %.1f ms). Halting retrieval.",
+                confidence,
                 latency_ms,
             )
 
@@ -188,7 +198,7 @@ Rules:
 
             return {
                 "tentative_subject": None,
-                "subject_confidence": "low",
+                "subject_confidence": confidence,
                 "clinical_subject": None,
                 "followup_pending": False,
                 "image_validation_status": "non_medical",
@@ -197,25 +207,45 @@ Rules:
                 "visual_extraction_latency_ms": round(latency_ms, 1),
             }
 
-        # Case B: Uncertain Visual Finding
-        if subject in {"uncertain", "none"}:
+        # Case B: Uncertain Visual Finding (or low-confidence non_medical) -> Keep image for Stage 2;
+        # retrieve only if current query / live context supplies an explicit hypothesis
+        if subject in {"uncertain", "none", "non_medical", "non-medical", "not_medical"}:
+            should_retrieve, retrieval_subject, intent = should_retrieve_multimodal(
+                user_query=user_query,
+                visual_subject=None,
+                live_subject=live_subject,
+                scope=scope,
+            )
             logger.info(
-                "⚠️ Uncertain visual finding (%.1f ms). Preserving text-based fallback retrieval.",
+                "⚠️ Uncertain visual finding (%.1f ms) | retrieval_subject=%s | retrieval=%s",
                 latency_ms,
+                retrieval_subject,
+                should_retrieve,
             )
             return {
                 "tentative_subject": None,
                 "subject_confidence": "low",
-                "clinical_subject": state.get("clinical_subject"),
+                "clinical_subject": retrieval_subject,
+                "query_intent": intent,
                 "image_validation_status": "uncertain",
-                "requires_retrieval": state.get("requires_retrieval", True),
+                "requires_retrieval": should_retrieve,
                 "visual_extraction_latency_ms": round(latency_ms, 1),
             }
 
-        # Case C: Confident Medical Finding
+        # Case C: Valid Medical Finding -> Keep visual observation in tentative_subject,
+        # prioritize explicit user hypothesis over visual finding for retrieval
+        should_retrieve, retrieval_subject, intent = should_retrieve_multimodal(
+            user_query=user_query,
+            visual_subject=subject,
+            live_subject=live_subject,
+            scope=scope,
+        )
+
         logger.info(
-            "✅ Stage 1 Visual Extraction Complete | subject='%s' | confidence='%s' | latency=%.1f ms",
+            "✅ Stage 1 Visual Extraction Complete | visual='%s' | retrieval_subject='%s' | retrieval=%s | confidence='%s' | latency=%.1f ms",
             subject,
+            retrieval_subject,
+            should_retrieve,
             confidence,
             latency_ms,
         )
@@ -223,9 +253,10 @@ Rules:
         return {
             "tentative_subject": subject,
             "subject_confidence": confidence,
-            "clinical_subject": subject,
+            "clinical_subject": retrieval_subject,
+            "query_intent": intent,
             "image_validation_status": "medical",
-            "requires_retrieval": state.get("requires_retrieval", True),
+            "requires_retrieval": should_retrieve,
             "visual_extraction_latency_ms": round(latency_ms, 1),
         }
 
@@ -236,13 +267,20 @@ Rules:
         AttributeError,
     ) as err:
         latency_ms = (time.perf_counter() - start) * 1000
+        should_retrieve, retrieval_subject, intent = should_retrieve_multimodal(
+            user_query=user_query,
+            visual_subject=None,
+            live_subject=live_subject,
+            scope=scope,
+        )
         logger.warning("⚠️ Visual extraction failed safely after %.1f ms: %s", latency_ms, err)
 
         return {
             "tentative_subject": None,
             "subject_confidence": "low",
-            "clinical_subject": state.get("clinical_subject"),
+            "clinical_subject": retrieval_subject,
+            "query_intent": intent,
             "image_validation_status": "uncertain",
-            "requires_retrieval": state.get("requires_retrieval", True),
+            "requires_retrieval": should_retrieve,
             "visual_extraction_latency_ms": round(latency_ms, 1),
         }

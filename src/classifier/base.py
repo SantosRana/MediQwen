@@ -51,7 +51,6 @@ class PrototypeClassifier:
             self.prototype_embeddings[label] = normalize_vectors(
                 np.asarray(raw_vectors)
             )
-            logger.info("label=%-12s prototypes=%d", label, len(examples))
 
         logger.info("%s ready.", self.__class__.__name__)
 

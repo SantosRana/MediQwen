@@ -5,18 +5,16 @@ and Ollama LLM clinical synthesis with output guardrails.
 """
 
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Sequence
 
 import requests
 
-from agent.nodes._shared import get_guardrails, get_vector_store, logger
+from agent.nodes._shared import get_guardrails, logger
 from agent.skills_loader import load_skill
 from agent.state import AgentState
 from config.settings import (
     MAX_CONTEXT_CHARS,
-    MEDICAL_SUBJECT_PATTERNS,
     MODEL_ID,
-    NON_TOPIC_WORDS,
     OLLAMA_CHAT_URL,
     OLLAMA_DEFAULT_MAX_TOKENS,
     OLLAMA_EXTENDED_MAX_TOKENS,
@@ -25,8 +23,6 @@ from config.settings import (
 )
 from rag.evidence_validator import PARTIAL, build_evidence_note
 from safety.guardrails import Guardrails
-from tools.subject_clarifier import get_known_kb_conditions
-from tools.text_utils import GENERIC_CLINICAL_TERMS
 
 
 def _format_bounded_context(
@@ -54,37 +50,12 @@ def _format_bounded_context(
     return "\n\n".join(blocks)
 
 
-def _extract_validated_vlm_subject(generated_text: str) -> Optional[str]:
-    """
-    Extract a clinical subject from multimodal VLM output only when it matches
-    a single, non-generic condition known in the local KB.
-    """
-    kb_conditions = set(get_known_kb_conditions(get_vector_store()))
-    if not kb_conditions:
-        return None
-
-    hits: set[str] = set()
-    for pattern in MEDICAL_SUBJECT_PATTERNS:
-        for match in pattern.finditer(generated_text):
-            candidate = match.group(1).strip().lower()
-            if (
-                candidate in GENERIC_CLINICAL_TERMS
-                or candidate in NON_TOPIC_WORDS
-                or len(candidate) < 4
-            ):
-                continue
-            if candidate in kb_conditions:
-                hits.add(candidate)
-
-    return next(iter(hits)) if len(hits) == 1 else None
-
-
 def safe_refusal_node(state: AgentState) -> Dict[str, Any]:
     """
     Generates tailored, safe refusal responses depending on whether
     a request was blocked by safety guardrails or simply missing KB context.
     """
-    # Preserve pre-generated refusal/crisis text from Guardrails
+    # Preserve pre-generated refusal/crisis text from Guardrails or Stage 1 non-medical image gate
     existing_response = state.get("agent_response")
     if existing_response:
         return {
@@ -215,8 +186,9 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             "active_skill": active_skill,
         }
 
-    # 2. Defensive Evidence Invariant
-    if requires_retrieval and not retrieved_context:
+    # 2. Defensive Evidence Invariant (text-only clinical retrieval requires grounded context;
+    #    multimodal triage degrades gracefully to VLM visual inspection on retrieval miss)
+    if requires_retrieval and not retrieved_context and dialog_state != "multimodal_triage":
         logger.error(
             "❌ No approved clinical context | risk=%s",
             risk_tier,
@@ -279,6 +251,19 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
     elif dialog_state == "multimodal_triage":
         active_skill = "multimodal_triage"
         active_skill_prompt = load_skill(active_skill)
+        gap = state.get("evidence_note") or (
+            build_evidence_note(PARTIAL, state.get("evidence_reason") or "")
+            if state.get("evidence_status") == PARTIAL
+            else None
+        )
+        if gap:
+            active_skill_prompt += f"\n\nEVIDENCE GAP: {gap}"
+        elif requires_retrieval and not retrieved_context:
+            active_skill_prompt += (
+                "\n\nEVIDENCE LIMITATION: No verified institutional documents were "
+                "retrieved for this query; base your response strictly on cautious "
+                "visual observations without claiming a diagnosis."
+            )
     elif requires_retrieval:
         active_skill = "evidence_synthesis"
         active_skill_prompt = load_skill(active_skill)
@@ -320,10 +305,17 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
 
     # Only attach active clinical state metadata when not in casual chat
     if dialog_state != "chat":
+        visual_obs = state.get("tentative_subject")
+        visual_line = (
+            f"\nSTAGE 1 VISUAL OBSERVATION: {visual_obs}"
+            if dialog_state == "multimodal_triage" and visual_obs
+            else ""
+        )
         system_instruction += (
             f"\n\nACTIVE DIALOGUE STATE: {dialog_state}"
             f"\nACTIVE TRIAGE RISK: {risk_tier}"
             f"\nCLINICAL SUBJECT: {subject_str}"
+            f"{visual_line}"
             f"{context_str}"
         )
 
@@ -334,11 +326,20 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
         else OLLAMA_DEFAULT_MAX_TOKENS
     )
 
+    effective_user_query = (
+        user_query
+        or (
+            "Please examine this image cautiously and share relevant visual observations and clinical triage guidance."
+            if clean_base64 and dialog_state == "multimodal_triage"
+            else ""
+        )
+    )
+
     payload = {
         "model": MODEL_ID,
         "messages": [
             {"role": "system", "content": system_instruction},
-            {"role": "user", "content": user_query},
+            {"role": "user", "content": effective_user_query},
         ],
         "think": False,
         "options": {
@@ -366,7 +367,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
             "think=False",
             payload["model"],
             len(system_instruction),
-            len(user_query),
+            len(effective_user_query),
             len(retrieved_context),
         )
 
@@ -442,20 +443,6 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
                 )
 
         # ---------------------------------------------------------
-        # Multimodal Subject Extraction (KB-verified & unambiguous only)
-        # ---------------------------------------------------------
-        extracted_subject = clinical_subject
-
-        if dialog_state == "multimodal_triage" and not extracted_subject:
-            matched_subject = _extract_validated_vlm_subject(generated_text)
-            if matched_subject:
-                extracted_subject = matched_subject
-                logger.info(
-                    "🏷️ Extracted KB-verified clinical subject: %s",
-                    extracted_subject,
-                )
-
-        # ---------------------------------------------------------
         # Output Guardrail Application
         # ---------------------------------------------------------
         risk_metadata["is_medical"] = (
@@ -470,7 +457,7 @@ def run_qwen_generation(state: AgentState) -> Dict[str, Any]:
 
         return {
             "agent_response": final_safe_text,
-            "clinical_subject": extracted_subject,
+            "clinical_subject": clinical_subject,
             "generation_success": True,
             "generation_error": None,
             "active_skill": active_skill,

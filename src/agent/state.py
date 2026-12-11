@@ -29,7 +29,7 @@ class AgentState(TypedDict, total=False):
     scope: str                              # Classified scope: 'MEDICAL', 'NUTRITION', 'MULTIMODAL', 'CASUAL', 'OUT_OF_SCOPE'
     scope_source: str                       # Decision driver: 'BGE', 'ANAPHORA_CONTEXT_OVERRIDE', 'TECHNICAL_OVERRIDE', etc.
     decision: str                           # Gate resolution: 'HIGH_CONFIDENCE', 'CONTEXT_RESOLVED', 'FALLBACK_ROUTED', 'UNCERTAIN'
-    risk_level: str                         # Evaluation from classifier: LOW, MEDIUM, HIGH, EMERGENCY
+    risk_level: str                         # Evaluation from classifier: LOW, MEDIUM, HIGH, EMERGENCY, EDUCATIONAL
     risk_metadata: Dict[str, Any]           # Specific triage metrics (triggers, score, emergency protocol)
     is_safe: bool                           # Safety guardrail check flag
     query_intent: Optional[Any]             # Structured QueryIntent object generated during RAG query construction

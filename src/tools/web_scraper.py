@@ -16,14 +16,14 @@ from tools.text_utils import is_allowed_domain, match_trusted_source
 logger = logging.getLogger("medigemma_scraper")
 
 
+# Static-HTML exclusions for any trusted domains that require JS rendering
+_NON_STATIC_DOMAINS: FrozenSet[str] = frozenset()
+
 class MedicalWebScraper:
     """
     Scrapes safe, whitelisted institutional clinical and nutrition data live
     as a backup fallback whenever local database lookups fail.
     """
-
-    # Static-HTML exclusions for any trusted domains that require JS rendering
-    _NON_STATIC_DOMAINS: FrozenSet[str] = frozenset()
 
     NUTRITION_DOMAINS: Tuple[str, ...] = tuple(
         domain
