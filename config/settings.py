@@ -405,6 +405,7 @@ MEDICAL_SUBJECT_PATTERNS: Tuple[Pattern[str], ...] = tuple(
 # True clinical synonym groups for bidirectional subject matching in evidence validation.
 # Keep distinct conditions (e.g., angina vs. hypertension, IBS vs. Crohn's) separate.
 SUBJECT_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    # --- Existing groups ---
     ("tuberculosis", "tb"),
     ("heart attack", "myocardial infarction"),
     ("flu", "influenza"),
@@ -419,6 +420,28 @@ SUBJECT_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("mono", "mononucleosis"),
     ("shingles", "herpes zoster"),
     ("chickenpox", "varicella"),
+
+    # --- Dermatology & Visual Triage ---
+    ("eczema", "atopic dermatitis"),
+    ("ringworm", "tinea", "tinea corporis"),
+    ("athlete's foot", "tinea pedis"),
+    ("jock itch", "tinea cruris"),
+    ("cold sore", "cold sores", "fever blister", "herpes labialis"),
+    ("canker sore", "canker sores", "aphthous ulcer", "aphthous ulcers"),
+    ("warts", "wart", "verruca", "verrucae"),
+    ("boil", "boils", "furuncle"),
+    ("stye", "hordeolum"),
+    ("dandruff", "seborrheic dermatitis"),
+    ("vitiligo", "leukoderma"),
+    ("alopecia", "hair loss"),
+
+    # --- Infectious & General Clinical ---
+    ("mpox", "monkeypox"),
+    ("strep throat", "streptococcal pharyngitis"),
+    ("ear infection", "otitis media"),
+    ("whooping cough", "pertussis"),
+    ("lockjaw", "tetanus"),
+    ("hydrophobia", "rabies"),
 )
 
 SUBJECT_ALIASES: Dict[str, Tuple[str, ...]] = {
@@ -426,6 +449,17 @@ SUBJECT_ALIASES: Dict[str, Tuple[str, ...]] = {
     for group in SUBJECT_ALIAS_GROUPS
     for term in group
 }
+
+
+def are_subject_aliases(subject_a: Optional[str], subject_b: Optional[str]) -> bool:
+    """True when two clinical subject strings are identical or in the same SUBJECT_ALIAS_GROUPS entry."""
+    a = (subject_a or "").strip().lower()
+    b = (subject_b or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return b in SUBJECT_ALIASES.get(a, ())
 
 def match_medical_subject(text: str) -> Optional[str]:
     """Return the earliest medical subject match (breaking ties by longest span)."""

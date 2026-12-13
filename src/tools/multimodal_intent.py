@@ -9,6 +9,7 @@ delegating general query intent and subject validation to intent_resolver.
 import re
 from typing import Optional, Tuple
 
+from config.settings import are_subject_aliases
 from tools.intent_resolver import (
     QueryIntent,
     is_usable_subject,
@@ -29,7 +30,8 @@ _PROPOSED_CONDITION_RE = re.compile(
     r"\b(?:could|can|might|may|is|does)\s+"
     r"(?:this|it|that|the\s+(?:rash|spot|lesion|bump|area|skin|mark|swelling))"
     r"(?:\s+(?:be|look\s+like|seem\s+like|appear\s+to\s+be|indicate|mean|represent))?\s+"
-    r"(?:an?\s+)?([a-z][a-z0-9\s\-]{2,40}?)(?:\s*[?.!,]|$)",
+    r"(?:an?\s+)?([a-z][a-z0-9\s\-]{2,40}?)"
+    r"(?:\s*(?:[?.!,]|\b(?:and|or|if|when|because|since|but)\b)|$)",
     re.IGNORECASE,
 )
 
@@ -74,6 +76,13 @@ def is_visual_observation_only(user_query: str) -> bool:
     return bool(_VISUAL_OBSERVATION_ONLY_RE.match(q))
 
 
+def _prefer_clinical_alias(primary: str, secondary: Optional[str]) -> str:
+    """When two subjects are known aliases (e.g. 'hives' and 'urticaria'), keep the more specific clinical term."""
+    if secondary and are_subject_aliases(primary, secondary):
+        return max((primary, secondary), key=lambda s: len(s.strip()))
+    return primary
+
+
 def should_retrieve_multimodal(
     user_query: str,
     visual_subject: Optional[str],
@@ -84,7 +93,8 @@ def should_retrieve_multimodal(
     Decide whether a multimodal turn requires medical evidence retrieval.
 
     Prioritizes an explicit condition hypothesis in the current query over any
-    active conversation subject, falling back to Stage 1's visual observation.
+    active conversation subject, falling back to Stage 1's visual observation,
+    while reconciling known lay/clinical aliases via SUBJECT_ALIAS_GROUPS.
     """
     valid_live_subject = (
         live_subject.strip()
@@ -97,8 +107,13 @@ def should_retrieve_multimodal(
         else None
     )
 
-    user_hypothesis = extract_proposed_condition(user_query) or valid_live_subject
-    retrieval_subject = user_hypothesis or valid_visual_subject
+    proposed = extract_proposed_condition(user_query)
+    if proposed:
+        retrieval_subject = _prefer_clinical_alias(proposed, valid_visual_subject)
+    elif valid_live_subject:
+        retrieval_subject = _prefer_clinical_alias(valid_live_subject, valid_visual_subject)
+    else:
+        retrieval_subject = valid_visual_subject
 
     if not retrieval_subject:
         return False, None, None

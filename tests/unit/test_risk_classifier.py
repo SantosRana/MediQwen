@@ -1,11 +1,13 @@
+# tests/unit/test_risk_classifier.py
 import numpy as np
 import pytest
 
-from safety.risk_classifier import (
-    RISK_PROTOTYPES,
+from classifier.base import PrototypeClassifier
+from classifier.risk_classifier import (
     RISK_CONFIDENCE_THRESHOLD,
     RISK_LEVELS,
     RISK_MARGIN_THRESHOLD,
+    RISK_PROTOTYPES,
     RiskClassifier,
     _fallback_level,
     check_emergency_rule,
@@ -57,6 +59,9 @@ class StubEmbeddings:
         if "near_tie_low_medium" in t:
             # LOW #1 (0.7106), MEDIUM #2 (0.7036) -> margin ~0.007 < NEAR_TIE_MARGIN (0.015)
             return self._norm(0.710 * self.basis["LOW"] + 0.703 * self.basis["MEDIUM"])
+        if "uncertain_low_medium" in t:
+            # LOW #1 (0.7209), MEDIUM #2 (0.6930) -> margin ~0.028 (between 0.015 and 0.05)
+            return self._norm(0.720 * self.basis["LOW"] + 0.692 * self.basis["MEDIUM"])
         if "uncertain_medium_low" in t:
             # MEDIUM #1 (0.7209), LOW #2 (0.6930) -> margin ~0.028 (between 0.015 and 0.05)
             return self._norm(0.720 * self.basis["MEDIUM"] + 0.692 * self.basis["LOW"])
@@ -66,7 +71,17 @@ class StubEmbeddings:
             return self.basis["EDUCATIONAL"]
 
         # General query mappings
-        if any(k in t for k in ("unconscious", "not breathing", "chest pain", "stroke", "seizure", "emergency_vec")):
+        if any(
+            k in t
+            for k in (
+                "unconscious",
+                "not breathing",
+                "chest pain",
+                "stroke",
+                "seizure",
+                "emergency_vec",
+            )
+        ):
             return self.basis["EMERGENCY"]
         if any(k in t for k in ("high fever", "severe pain", "bloody stools", "high_vec")):
             return self.basis["HIGH"]
@@ -90,11 +105,14 @@ def classifier() -> RiskClassifier:
 
 
 # ---------------------------------------------------------------------------
-# 1. Initialization & Pure BGE Scoring (RiskClassifier.classify_risk)
+# 1. Initialization & Pure BGE Scoring (PrototypeClassifier / RiskClassifier)
 # ---------------------------------------------------------------------------
 
 
-def test_prototype_matrices_are_unit_normalized(classifier: RiskClassifier):
+def test_risk_classifier_inherits_prototype_classifier_and_normalizes_vectors(
+    classifier: RiskClassifier,
+):
+    assert isinstance(classifier, PrototypeClassifier)
     assert set(classifier.prototype_embeddings.keys()) == set(RISK_LEVELS)
     for level, matrix in classifier.prototype_embeddings.items():
         norms = np.linalg.norm(matrix, axis=1)
@@ -106,6 +124,7 @@ def test_classify_risk_empty_query_returns_uncertain_educational(classifier: Ris
     assert res["best_risk"] == "EDUCATIONAL"
     assert res["best_score"] == 0.0
     assert res["second_risk"] is None
+    assert res["scores"] == {}
     assert res["decision"] == "UNCERTAIN"
 
 
@@ -213,13 +232,30 @@ def test_fallback_near_tie_takes_more_severe_candidate():
     assert reason == "near_tie_more_severe"
 
 
+def test_fallback_worsening_signal_promotes_more_severe_candidate():
+    bge = {
+        "best_risk": "LOW",
+        "margin": 0.03,
+        "scores": {"LOW": 0.65, "MEDIUM": 0.62, "HIGH": 0.50, "EMERGENCY": 0.40, "EDUCATIONAL": 0.30},
+    }
+    level, reason = _fallback_level(bge, active_concern=True, worsening=True)
+    assert level == "MEDIUM"
+    assert reason == "worsening_signal"
+
+
 # ---------------------------------------------------------------------------
 # 4. End-to-End Decision Gate (classify_risk_with_gate)
 # ---------------------------------------------------------------------------
 
 
+def test_gate_empty_query_returns_fallback_educational(classifier: RiskClassifier):
+    res = classify_risk_with_gate(classifier, "   ")
+    assert res["risk_level"] == "EDUCATIONAL"
+    assert res["risk_source"] == "DETERMINISTIC_FALLBACK"
+    assert res["decision"] == "FALLBACK_ROUTED"
+
+
 def test_gate_priority_1_emergency_rule_overrides_bge(classifier: RiskClassifier):
-    # Even if embeddings lean LOW, deterministic emergency rule wins
     res = classify_risk_with_gate(classifier, "low_vec but he is unconscious and not breathing")
     assert res["risk_level"] == "EMERGENCY"
     assert res["risk_source"] == "EMERGENCY_RULE"
@@ -239,25 +275,33 @@ def test_gate_priority_2_educational_frame_without_concern_resolves_educational(
 def test_gate_priority_3_confident_educational_demoted_when_personal_concern(
     classifier: RiskClassifier,
 ):
-    # Query scores closest to EDUCATIONAL, but "I have" flags active personal concern
     res = classify_risk_with_gate(classifier, "I have a personal_educational_query about my rash.")
     assert res["risk_level"] != "EDUCATIONAL"
     assert res["risk_source"] == "CONTEXT"
     assert res["signals"]["active_concern"] is True
 
 
-def test_gate_priority_4_followup_inherits_prior_level_but_caps_emergency_at_high(
+def test_gate_priority_4_followup_inherits_prior_level_and_adjusts_extremes(
     classifier: RiskClassifier,
 ):
-    res = classify_risk_with_gate(
+    res_emergency = classify_risk_with_gate(
         classifier,
         "uncertain_medium_low should I worry about this?",
         clinical_subject="chest pain",
         prior_risk_level="EMERGENCY",
     )
-    assert res["risk_level"] == "HIGH"
-    assert res["risk_source"] == "CONTEXT"
-    assert res["signals"]["history_hold"] is True
+    assert res_emergency["risk_level"] == "HIGH"
+    assert res_emergency["risk_source"] == "CONTEXT"
+    assert res_emergency["signals"]["history_hold"] is True
+
+    res_edu = classify_risk_with_gate(
+        classifier,
+        "uncertain_medium_low I have this rash on my arm.",
+        clinical_subject="eczema",
+        prior_risk_level="EDUCATIONAL",
+    )
+    assert res_edu["risk_level"] == "LOW"
+    assert res_edu["risk_source"] == "CONTEXT"
 
 
 def test_gate_priority_5_and_6_worsening_escalates_once_and_never_double_jumps(
@@ -270,7 +314,7 @@ def test_gate_priority_5_and_6_worsening_escalates_once_and_never_double_jumps(
     assert res_confident["risk_level"] == "MEDIUM"
     assert res_confident["escalated_from"] == "LOW"
 
-    # Near-tie LOW/MEDIUM already promotes to MEDIUM via tiebreak_raised;
+    # Near-tie LOW/MEDIUM promotes to MEDIUM via tiebreak_raised;
     # worsening must NOT escalate it a second time to HIGH.
     res_tie = classify_risk_with_gate(
         classifier, "I have a near_tie_low_medium symptom and it is getting worse."
@@ -278,6 +322,16 @@ def test_gate_priority_5_and_6_worsening_escalates_once_and_never_double_jumps(
     assert res_tie["risk_level"] == "MEDIUM"
     assert res_tie["signals"]["tiebreak_raised"] is True
     assert res_tie["escalated_from"] is None
+
+    # Uncertain LOW/MEDIUM promoted via worsening_signal in _fallback_level;
+    # step 6 must also skip double-escalation.
+    res_uncertain_worsen = classify_risk_with_gate(
+        classifier, "I have an uncertain_low_medium symptom that is getting worse."
+    )
+    assert res_uncertain_worsen["risk_level"] == "MEDIUM"
+    assert res_uncertain_worsen["signals"]["fallback_reason"] == "worsening_signal"
+    assert res_uncertain_worsen["signals"]["tiebreak_raised"] is True
+    assert res_uncertain_worsen["escalated_from"] is None
 
 
 def test_gate_priority_6_worsening_never_escalates_high_to_emergency(classifier: RiskClassifier):
@@ -289,8 +343,6 @@ def test_gate_priority_6_worsening_never_escalates_high_to_emergency(classifier:
 
 
 def test_gate_priority_7_history_floor_prevents_dropping_below_high(classifier: RiskClassifier):
-    # Even if current turn scores confidently LOW, follow-up with active concern
-    # to a prior HIGH turn must hold at HIGH.
     res = classify_risk_with_gate(
         classifier,
         "My mild headache is still here, what about this?",

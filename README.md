@@ -75,7 +75,6 @@ flowchart TD
     L --> M
 ```
 
-Emergency handling is a priority and should not depend on successful image interpretation or successful retrieval. Emergency guidance can be included alongside relevant retrieved information; retrieval failure must not suppress the emergency message.
 
 ---
 
@@ -115,7 +114,7 @@ The clinical risk classifier (`src/classifier/risk_classifier.py`) reuses the sa
 
 | Example request | Illustrative risk level |
 |---|---|
-| "How does insulin regulate blood glucose?" | `EDUCATIONAL` |
+| "What is high blood pressure?" | `EDUCATIONAL` |
 | "He has a small wound." | `LOW` |
 | "I have a rash." | `MEDIUM` |
 | "My rash is spreading rapidly with a fever." | `HIGH` |
@@ -126,14 +125,19 @@ The clinical risk classifier (`src/classifier/risk_classifier.py`) reuses the sa
 
 ### 4. Multimodal Processing
 
-When an image is attached, the multimodal branch prepares it for local vision-language inference.
+When an image is attached, the multimodal branch coordinates visual assessment, retrieval decisions, and local vision-language generation.
 
-- **Image Normalization:** Normalizes and resizes images while preserving their original aspect ratios.
-- **Payload Preparation:** Converts processed images into PNG/Base64 payloads for the local vision-language model.
-- **Visual Subject Extraction:** When a clinical follow-up requires retrieval, tentative visual labels help establish a subject for formulating the retrieval query.
-- **Visual Uncertainty Handling:** Treats extracted visual labels as retrieval aids rather than confirmed diagnoses.
-- **Fallback Handling:** If visual extraction is uncertain or fails, avoids inventing a subject and uses the original user query where appropriate.
-- **Direct Visual Generation:** When retrieval is unnecessary, proceeds to cautious image-based observation generation.
+- **Context Isolation:** Clears stale clinical subjects when entering `multimodal_triage`, unless the user explicitly refers to a finding from a previous turn.
+- **Image Normalization:** Validates and resizes images while preserving their original aspect ratios.
+- **Payload Preparation:** Converts processed images into PNG/Base64 payloads for local Ollama inference.
+- **Stage-1 Visual Screening:** Uses the local vision-language model to classify images as medical, non-medical, or uncertain, and extract tentative visual observations.
+- **Intent-Based Retrieval:** Uses `multimodal_intent.py` to distinguish visual-only requests from clinical information requests and determine whether retrieval is necessary.
+- **User Hypothesis Precedence:** Prioritizes explicit condition hypotheses in the user's query over tentative visual labels when selecting the retrieval subject, including compound questions.
+- **Subject Reconciliation:** Uses `SUBJECT_ALIAS_GROUPS` to reconcile clinical and common terms (e.g., "hives" and "urticaria") across visual observations, user queries, and retrieved evidence.
+- **Visual Uncertainty Handling:** Keeps tentative visual observations separate from retrieval subjects and never treats extracted labels as confirmed diagnoses.
+- **Graceful Evidence Fallback:** If local retrieval and optional web search fail to provide sufficient evidence, continues to multimodal generation with an explicit evidence limitation rather than failing closed.
+- **Skill-Guided Generation:** Uses the local Qwen model guided by `multimodal_triage.md` to interpret the original image, user query, visual observations, and available medical evidence while communicating uncertainty and avoiding definitive image-based diagnoses.
+- **Direct Visual Generation:** When retrieval is unnecessary, proceeds directly to cautious image-based observation generation.
 
 ### 5. Retrieval-Augmented Generation (RAG)
 
@@ -249,19 +253,21 @@ MediQwen/
 │   ├── agent/
 │   │   ├── __init__.py                 # Exports compiled LangGraph agent entrypoints
 │   │   ├── graph.py                    # Defines LangGraph state machine nodes and conditional routing edges
-│   │   ├── state.py                    #  TypedDict schema for conversation state, risk, scope, and evidence
+│   │   ├── state.py                    # TypedDict schema for conversation state, risk, scope, and evidence
 │   │   ├── skills_loader.py            # Loads stage-specific Markdown skill prompts from config/skills/
 │   │   └── nodes/
-│   │       ├── __init__.py             #  Re-exports graph node callables for graph assembly
-│   │       ├── _shared.py              # Lazy singletons for embeddings, classifiers, vector store, and LLM
-│   │       ├── classification.py       # Runs input guardrails, scope routing, and clinical risk triage
+│   │       ├── __init__.py             # Re-exports graph node callables for graph assembly
+│   │       ├── _shared.py              # Lazy singletons for embeddings, classifiers, vector store, and tools
+│   │       ├── classification.py       # Scope gating, clinical risk triage, subject resolution, and clarification
+│   │       ├── dialogue_manager.py     # Node 1 FSM for safety boundaries, multimodal context, and routing state
+│   │       ├── image.py                # Image preprocessing and Stage-1 tentative visual subject extraction
 │   │       ├── retrieval.py            # Executes local hybrid search, evidence validation, and web fallback
-│   │       └── generation.py           # Synthesizes grounded responses and applies output safety checks
+│   │       └── generation.py           # Synthesizes grounded responses, safe refusals, and output safety checks
 │   │
 │   ├── classifier/
 │   │   ├── __init__.py                 # Exports risk and scope classifiers and public routing gates
 │   │   ├── base.py                     # Shared BGE prototype embedding, cosine scoring, and margin base class
-│   │   ├── risk_classifier.py          #  Emergency rules + BGE semantic clinical risk triage
+│   │   ├── risk_classifier.py          # Emergency rules + BGE semantic clinical risk triage
 │   │   └── scope_classifier.py         # Domain routing (MEDICAL/NUTRITION/CASUAL/OOS) + follow-up detection
 │   │
 │   ├── models/
@@ -276,52 +282,54 @@ MediQwen/
 │   │
 │   ├── safety/
 │   │   ├── __init__.py                 # Exports input/output safety guardrail functions
-│   │   └── guardrails.py               #  Regex/policy checks for prompt injection, self-harm, and unsafe advice
+│   │   └── guardrails.py               # Regex/policy checks for prompt injection, self-harm, and unsafe advice
 │   │
 │   ├── tools/
 │   │   ├── __init__.py                 # Exports shared NLP, intent, clarification, and scraping helpers
 │   │   ├── text_utils.py               # NFKC normalization, stemming, tokenizers, keyword & host matchers
 │   │   ├── intent_resolver.py          # Extracts query intents/locations and builds local/web search queries
+│   │   ├── multimodal_intent.py        # Visual observation gating, proposed-condition extraction, and alias rules
 │   │   ├── subject_clarifier.py        # Harvests fuzzy KB typo suggestions and classifies user confirmations
-│   │   └── web_scraper.py              #  Whitelisted medical/nutrition web search and HTML-to-Markdown scraper
+│   │   └── web_scraper.py              # Whitelisted medical/nutrition web search and HTML-to-Markdown scraper
 │   │
 │   └── preprocessing/
 │       ├── __init__.py                 # Exports image preprocessing utilities
-│       └── image_processor.py          #  Validates, resizes, and encodes uploaded images for multimodal inference
+│       └── image_processor.py          # Validates, resizes, and encodes uploaded images for multimodal inference
 │
 ├── tests/
 │   ├── benchmark/
 │   │   ├── __init__.py                 # Benchmark package marker
-│   │   └── evaluate_pipeline.py        # End-to-end latency, grounding, and retrieval quality benchmark runner
+│   │   └── evaluate_pipeline.py        # 16-scenario end-to-end latency, grounding, and routing benchmark runner
 │   │
 │   ├── integration/
-│   │   ├── __init__.py                 #  Integration test package marker
-│   │   └── test_graph.py               # Full multi-turn LangGraph execution tests with mocked LLM/tools
+│   │   ├── __init__.py                 # Integration test package marker
+│   │   └── test_graph.py               # Full multi-turn LangGraph execution and routing integration tests
 │   │
 │   └── unit/
 │       ├── __init__.py                 # Unit test package marker
+│       ├── test_agent_nodes.py         # Dialogue manager FSM, Stage-1 vision, web cache gating, and generation tests
 │       ├── test_api_server.py          # FastAPI request validation, status codes, and payload schema tests
-│       ├── test_guardrails.py          #  Input/output safety filter and obfuscation bypass tests
+│       ├── test_guardrails.py          # Input/output safety filter and obfuscation bypass tests
 │       ├── test_evidence_validation.py # Subject rank gating, header regex matching, and SUFFICIENT/PARTIAL logic
-│       ├── test_graph_routing.py       #  Conditional edge routing across scope, risk, clarification, and fallback
+│       ├── test_graph_routing.py       # Conditional edge routing across scope, risk, clarification, and fallback
 │       ├── test_typo_clarification.py  # Fuzzy KB condition matching, ambiguity handling, and reply classification
-│       ├── test_intent_resolver.py     # Intent extraction, location formatting, pronoun merge, and web queries
+│       ├── test_intent_resolver.py     # Intent extraction, location formatting, pronoun merge, and multimodal gating
 │       ├── test_text_utils.py          # Input normalization, stemming, phrase keyword matching, and host checks
-│       ├── test_vector_store.py        # Hybrid  RRF/MMR fusion, BM25 subject gate, and list_conditions() sync
-│       └── test_web_scraper.py         #  Post-redirect domain guard, Content-Type filtering, and section chunking
+│       ├── test_vector_store.py        # Hybrid RRF/MMR fusion, BM25 subject gate, and list_conditions() sync
+│       └── test_web_scraper.py         # Post-redirect domain guard, Content-Type filtering, and section chunking
 │
 ├── notebooks/
-│   ├── 01_ingestion_and_retrieval.ipynb #  Knowledge-base ingestion, chunking, indexing, and retrieval validation
-│   ├── 02_agent_nodes_validation.ipynb #  Interactive validation of LangGraph node transitions
-│   ├── 03_scope_classifier.ipynb       #  Prototype tuning and confusion matrix for BGEScopeClassifier
-│   ├── 04_risk_classifier.ipynb        #  Emergency rule and prototype evaluation for RiskClassifier
-│   └── 05_quality_evaluation.ipynb     #  End-to-end response quality and grounding evaluation
+│   ├── 01_ingestion_and_retrieval.ipynb # Knowledge-base ingestion, chunking, indexing, and retrieval validation
+│   ├── 02_agent_nodes_validation.ipynb # Interactive validation of LangGraph node transitions
+│   ├── 03_scope_classifier.ipynb       # Prototype tuning and confusion matrix for BGEScopeClassifier
+│   ├── 04_risk_classifier.ipynb        # Emergency rule and prototype evaluation for RiskClassifier
+│   └── 05_quality_evaluation.ipynb     # End-to-end response quality and grounding evaluation
 │
-├── Modelfile                           # Ollama  model definition and inference parameters
-├── requirements.txt                    # Pinned  Python dependencies
+├── Modelfile                           # Ollama model definition and inference parameters
+├── requirements.txt                    # Pinned Python dependencies
 ├── .env                                # Local environment variables and API/runtime overrides
 ├── pyproject.toml                      # Build configuration, pytest paths, and linter settings
-└── README.md                           #  Architecture overview, setup steps, and usage guide
+└── README.md                           # Architecture overview, setup steps, and usage guide
 
 ```
 
@@ -409,8 +417,8 @@ python tests/benchmark/evaluate_pipeline.py
 
 The deterministic unit and integration suites mock external HTTP, DDGS, and LLM calls to test core component boundaries:
 
-- **Safety & Routing:** Input/output guardrails, LangGraph edge routing, multi-turn state, fallbacks, and emergency escalation (`test_guardrails.py`, `test_graph_routing.py`, `test_graph.py`).
-- **Query & Clarification:** Text normalization, follow-up subject resolution, and fuzzy typo confirmation (`test_text_utils.py`, `test_intent_resolver.py`, `test_typo_clarification.py`).
+- **Safety & Routing:** Input/output guardrails, Dialogue Manager state transitions, LangGraph edge routing, multi-turn state, fallbacks, and emergency escalation (`test_guardrails.py`, `test_agent_nodes.py` `test_graph_routing.py`, `test_graph.py`).
+- **Query, Multimodal & Clarification:** Text normalization, follow-up subject resolution, and fuzzy typo confirmation (`test_text_utils.py`, `test_intent_resolver.py`, `test_typo_clarification.py`).
 - **RAG & Web Fallback:** Hybrid RRF/MMR retrieval, BM25 gating, evidence validation, and post-redirect web scraping (`test_vector_store.py`, `test_evidence_validation.py`, `test_web_scraper.py`).
 - **API Layer:** FastAPI request validation and response schemas (`test_api_server.py`).
 
@@ -447,7 +455,7 @@ The following figures are reported from the project's evaluation runs; they are 
 
 ### LangGraph Pipeline and Regression Evaluation
 
-- **Reported evaluator result:** 11 / 11 regression scenarios passed.
+- **Reported evaluator result:** 16 / 16 regression scenarios passed.
 - **Layer 1 guardrail interception:** reported below 10 ms in the evaluated setup.
 - **Cached web-RAG latency:** approximately 140 ms in the evaluated setup.
 

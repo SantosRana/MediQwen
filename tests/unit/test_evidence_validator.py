@@ -1,12 +1,15 @@
+# tests/unit/test_evidence_validator.py
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Optional, Sequence
 
 from rag.evidence_validator import (
     INSUFFICIENT,
     PARTIAL,
     SUFFICIENT,
+    build_evidence_note,
     validate_evidence,
 )
+from tools.intent_resolver import QueryIntent
 
 
 @dataclass
@@ -15,28 +18,54 @@ class FakeDoc:
     metadata: dict = field(default_factory=dict)
 
 
-@dataclass
-class FakeIntent:
-    intents: List[str] = field(default_factory=list)
-    subject: Optional[str] = None
-    user_query: str = ""
-    clean_query: str = ""
-    scope: str = "MEDICAL"
-
-    def __post_init__(self):
-        if not self.user_query and self.clean_query:
-            self.user_query = self.clean_query
-        elif not self.clean_query and self.user_query:
-            self.clean_query = self.user_query
-
-
-def test_empty_candidates_returns_insufficient():
-    kept, status, reason = validate_evidence(
-        [], FakeIntent(intents=["treatment"], subject="urticaria")
+def _make_intent(
+    intents: Sequence[str] = (),
+    subject: Optional[str] = None,
+    user_query: str = "",
+    clean_query: str = "",
+    scope: str = "MEDICAL",
+    location: Optional[str] = None,
+) -> QueryIntent:
+    uq = user_query or clean_query
+    cq = clean_query or user_query
+    return QueryIntent(
+        user_query=uq,
+        subject=subject,
+        intents=tuple(intents),
+        location=location,
+        clean_query=cq,
+        scope=scope,
     )
+
+
+def test_empty_candidates_or_non_positive_keep_returns_insufficient():
+    intent = _make_intent(intents=["treatment"], subject="urticaria")
+    kept, status, reason = validate_evidence([], intent)
     assert kept == []
     assert status == INSUFFICIENT
     assert reason == "no_candidates"
+
+    doc = FakeDoc("Urticaria treatment.", {"condition": "Urticaria", "section_header": "Treatment"})
+    kept_zero, status_zero, reason_zero = validate_evidence([doc], intent, keep=0)
+    assert kept_zero == []
+    assert status_zero == INSUFFICIENT
+    assert reason_zero == "no_candidates"
+
+
+def test_targetless_query_with_no_subject_returns_insufficient_no_subject():
+    docs = [
+        FakeDoc(
+            page_content="Common side effects include drowsiness and dry mouth.",
+            metadata={"condition": "Antihistamines", "section_header": "Side Effects"},
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs,
+        _make_intent(intents=["side_effects"], subject=None, user_query="what are the side effects"),
+    )
+    assert kept == []
+    assert status == INSUFFICIENT
+    assert reason == "no_subject"
 
 
 def test_wrong_condition_is_dropped_as_subject_mismatch():
@@ -47,7 +76,22 @@ def test_wrong_condition_is_dropped_as_subject_mismatch():
         )
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="urticaria")
+        docs, _make_intent(intents=["treatment"], subject="urticaria")
+    )
+    assert kept == []
+    assert status == INSUFFICIENT
+    assert reason == "subject_mismatch"
+
+
+def test_clinical_qualifier_conflict_is_rejected_as_subject_mismatch():
+    docs = [
+        FakeDoc(
+            page_content="Chronic bronchitis is a long-term airway inflammation.",
+            metadata={"condition": "Chronic Bronchitis", "title": "Chronic Bronchitis", "section_header": "Overview"},
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs, _make_intent(intents=["overview"], subject="acute bronchitis")
     )
     assert kept == []
     assert status == INSUFFICIENT
@@ -55,8 +99,6 @@ def test_wrong_condition_is_dropped_as_subject_mismatch():
 
 
 def test_multi_word_condition_shared_word_is_rejected_as_subject_mismatch():
-    # "heart failure" shares "heart" with "heart attack", but neither metadata nor contiguous
-    # body phrase matches "heart attack" -> must be dropped (INSUFFICIENT), not PARTIAL.
     docs = [
         FakeDoc(
             page_content="Heart failure treatment includes ACE inhibitors and diuretics.",
@@ -68,11 +110,47 @@ def test_multi_word_condition_shared_word_is_rejected_as_subject_mismatch():
         ),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="heart attack")
+        docs, _make_intent(intents=["treatment"], subject="heart attack")
     )
     assert kept == []
     assert status == INSUFFICIENT
     assert reason == "subject_mismatch"
+
+
+def test_subject_alias_expansion_matches_canonical_condition():
+    docs = [
+        FakeDoc(
+            page_content="Urticaria (hives) can be triggered by allergens or stress.",
+            metadata={"condition": "Urticaria", "title": "Urticaria", "section_header": "Causes"},
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs, _make_intent(intents=["causes"], subject="hives")
+    )
+    assert status == SUFFICIENT
+    assert reason == "ok"
+    assert len(kept) == 1
+
+
+def test_multimodal_visual_subject_skin_rash_validates_sufficient():
+    docs = [
+        FakeDoc(
+            page_content="A skin rash is an area of irritated, red, or swollen skin.",
+            metadata={"condition": "Skin Rash", "title": "Skin Rash", "section_header": "Overview"},
+        )
+    ]
+    kept, status, reason = validate_evidence(
+        docs,
+        _make_intent(
+            intents=[],
+            subject="skin rash",
+            user_query="What is this?",
+            scope="MULTIMODAL",
+        ),
+    )
+    assert status == SUFFICIENT
+    assert reason == "ok"
+    assert len(kept) == 1
 
 
 def test_promotes_matching_intent_chunk_beyond_top_3_to_sufficient():
@@ -83,7 +161,7 @@ def test_promotes_matching_intent_chunk_beyond_top_3_to_sufficient():
         FakeDoc("Second-generation antihistamines treat urticaria.", {"condition": "Urticaria", "section_header": "Treatment"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="urticaria"), keep=3
+        docs, _make_intent(intents=["treatment"], subject="urticaria"), keep=3
     )
     assert status == SUFFICIENT
     assert reason == "ok"
@@ -97,7 +175,7 @@ def test_partial_when_one_requested_intent_is_missing():
         FakeDoc("Urticaria triggers include medications.", {"condition": "Urticaria", "section_header": "Causes"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["causes", "treatment"], subject="urticaria")
+        docs, _make_intent(intents=["causes", "treatment"], subject="urticaria")
     )
     assert status == PARTIAL
     assert reason == "no_evidence_for:treatment"
@@ -110,7 +188,7 @@ def test_explicit_intent_with_no_matching_headers_preserves_subject_partial():
         FakeDoc("Urticaria causes itchy wheals.", {"condition": "Urticaria", "section_header": "Symptoms"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="urticaria")
+        docs, _make_intent(intents=["treatment"], subject="urticaria")
     )
     assert len(kept) == 1
     assert kept[0].metadata["section_header"] == "Symptoms"
@@ -126,7 +204,7 @@ def test_body_only_alias_or_web_chunk_returns_partial_subject_unverified():
         )
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="urticaria")
+        docs, _make_intent(intents=["treatment"], subject="urticaria")
     )
     assert len(kept) == 1
     assert status == PARTIAL
@@ -141,22 +219,28 @@ def test_partial_metadata_anchor_with_remaining_tokens_in_body_is_subject_unveri
         )
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["overview"], subject="chronic bronchitis")
+        docs, _make_intent(intents=["overview"], subject="chronic bronchitis")
     )
     assert len(kept) == 1
     assert status == PARTIAL
     assert reason == "subject_unverified"
 
 
-def test_no_subject_query_resolves_to_subject_unverified_when_docs_exist():
+def test_nutrition_scope_allows_partial_metadata_and_body_token_match():
     docs = [
         FakeDoc(
-            page_content="Common side effects include drowsiness and dry mouth.",
-            metadata={"condition": "Antihistamines", "section_header": "Side Effects"},
+            page_content="Vitamin B12 deficiency can cause fatigue and megaloblastic anemia.",
+            metadata={"condition": "Vitamins", "title": "Vitamin Overview", "section_header": "Deficiency"},
         )
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["side_effects"], subject=None, clean_query="what are the side effects")
+        docs,
+        _make_intent(
+            intents=["deficiency"],
+            subject="vitamin b12",
+            user_query="What happens with vitamin B12 deficiency?",
+            scope="NUTRITION",
+        ),
     )
     assert len(kept) == 1
     assert status == PARTIAL
@@ -171,7 +255,7 @@ def test_definition_query_promotes_overview_to_sufficient():
         FakeDoc("High blood pressure (hypertension) is persistent elevated arterial pressure.", {"condition": "Hypertension", "section_header": "Overview"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=[], subject="hypertension"), keep=3
+        docs, _make_intent(intents=[], subject="hypertension"), keep=3
     )
     assert status == SUFFICIENT
     assert reason == "ok"
@@ -184,7 +268,7 @@ def test_prognosis_intent_matches_outlook_and_duration():
         FakeDoc("Most cases resolve within 1 to 2 weeks.", {"condition": "Bronchitis", "section_header": "Duration"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["prognosis"], subject="bronchitis")
+        docs, _make_intent(intents=["prognosis"], subject="bronchitis")
     )
     assert status == SUFFICIENT
     assert reason == "ok"
@@ -200,7 +284,7 @@ def test_recommended_intake_intent_matches_intake_headers():
     ]
     kept, status, reason = validate_evidence(
         docs,
-        FakeIntent(
+        _make_intent(
             intents=["recommended_intake"],
             subject="vitamin d",
             user_query="How much vitamin D do I need per day?",
@@ -223,7 +307,7 @@ def test_subject_in_section_header_only_stays_partial_subject_unverified():
         )
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["treatment"], subject="lupus")
+        docs, _make_intent(intents=["treatment"], subject="lupus")
     )
     assert len(kept) == 1
     assert status == PARTIAL
@@ -236,8 +320,21 @@ def test_three_requested_intents_with_two_available_identifies_missing_intent():
         FakeDoc("Urticaria triggers include medications.", {"condition": "Urticaria", "section_header": "Causes"}),
     ]
     kept, status, reason = validate_evidence(
-        docs, FakeIntent(intents=["symptoms", "causes", "treatment"], subject="urticaria")
+        docs, _make_intent(intents=["symptoms", "causes", "treatment"], subject="urticaria")
     )
     assert len(kept) == 2
     assert status == PARTIAL
     assert reason == "no_evidence_for:treatment"
+
+
+def test_build_evidence_note_formats_all_statuses():
+    assert build_evidence_note(SUFFICIENT, "ok") is None
+    assert "not provide sufficient evidence" in build_evidence_note(INSUFFICIENT, "subject_mismatch")
+    assert "Evidence validation is disabled" in build_evidence_note("DISABLED", "evidence_filter_disabled")
+    assert "related but different condition" in build_evidence_note(PARTIAL, "subject_unverified")
+
+    missing_note = build_evidence_note(PARTIAL, "no_evidence_for:side_effects,treatment")
+    assert "side effects, treatment" in missing_note
+
+    generic_partial = build_evidence_note(PARTIAL, "custom_gap")
+    assert "Partial evidence (custom_gap)" in generic_partial

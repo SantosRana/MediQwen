@@ -22,14 +22,44 @@ from config.settings import (
     WEB_SEARCH_MAX_RESULTS,
 )
 from rag.evidence_validator import INSUFFICIENT, PARTIAL, validate_evidence, build_evidence_note
+from tools.subject_clarifier import harvest_subject_suggestion
+from tools.text_utils import build_metadata, match_trusted_source
 from tools.intent_resolver import (
+    QueryIntent,
     build_local_query,
     build_web_query,
     resolve_query_intent,
     resolve_search_domain,
 )
-from tools.subject_clarifier import harvest_subject_suggestion
-from tools.text_utils import build_metadata, match_trusted_source
+
+
+def _fresh_intent(state: AgentState) -> QueryIntent:
+    """Return cached QueryIntent when aligned with state, otherwise resolve fresh."""
+    user_query = state.get("user_query", "").strip()
+    clinical_subject = state.get("clinical_subject")
+    current_scope = state.get("scope")
+    intent = state.get("query_intent")
+    if (
+        intent is None
+        or intent.user_query != user_query
+        or intent.subject != clinical_subject
+        or intent.scope != current_scope
+    ):
+        return resolve_query_intent(
+            user_query=user_query,
+            clinical_subject=clinical_subject,
+            scope=current_scope,
+        )
+    return intent
+
+
+def _format_evidence_chunks(docs: List[Document]) -> List[str]:
+    """Extract non-empty text chunks from validated evidence documents."""
+    return [
+        doc.page_content.strip()
+        for doc in docs
+        if isinstance(doc.page_content, str) and doc.page_content.strip()
+    ]
 
 
 def run_vector_search(state: AgentState) -> Dict[str, Any]:

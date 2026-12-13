@@ -26,6 +26,7 @@ from tools.intent_resolver import (
 )
 from tools.subject_clarifier import classify_clarification_reply
 from tools.text_utils import compile_keyword_pattern, normalize_expression
+from tools.multimodal_intent import is_visual_observation_only
 
 ClarificationOutcome = Literal[
     "none",
@@ -283,6 +284,23 @@ def run_risk_classification(state: AgentState) -> Dict[str, Any]:
     """Node 2: Triage risk classification (evaluates user_query only; never OCR text)."""
     logger.info("=== [Node: Risk Classification] ===")
     user_query = state.get("user_query", "")
+    prior_risk = str(state.get("risk_level") or "LOW").upper().strip()
+
+    if (
+        str(state.get("dialog_state") or "").lower().strip() == "multimodal_triage"
+        and is_visual_observation_only(user_query)
+        and prior_risk not in {"HIGH", "EMERGENCY"}
+    ):
+        logger.info("👁️ Bare visual observation query -> defaulting risk_level to LOW.")
+        return {
+            "risk_level": "LOW",
+            "risk_metadata": {
+                "risk_level": "LOW",
+                "risk_source": "VISUAL_OBSERVATION_DEFAULT",
+                "is_medical": True,
+            },
+        }
+
     classification = classify_risk_with_gate(
         get_risk_classifier(),
         user_query,

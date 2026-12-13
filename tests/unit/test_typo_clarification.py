@@ -5,6 +5,7 @@ from agent.nodes import run_dialogue_manager, safe_refusal_node
 from tools.intent_resolver import resolve_query_intent
 from tools.subject_clarifier import (
     classify_clarification_reply,
+    get_known_kb_conditions,
     harvest_subject_suggestion,
 )
 
@@ -13,6 +14,99 @@ from tools.subject_clarifier import (
 class FakeDoc:
     page_content: str
     metadata: dict = field(default_factory=dict)
+
+
+class StubVectorStore:
+    def __init__(self, conditions: list[str]):
+        self._conditions = list(conditions)
+
+    def list_conditions(self) -> list[str]:
+        return list(self._conditions)
+
+
+class BrokenVectorStore:
+    def list_conditions(self) -> list[str]:
+        raise RuntimeError("KB unavailable")
+
+
+# =======================================================================
+# 1. Vector Store Condition Harvesting & Caching (get_known_kb_conditions)
+# =======================================================================
+
+
+def test_get_known_kb_conditions_caches_and_invalidates_on_change():
+    vs = StubVectorStore(["Diabetes", "Celiac Disease", "Hypertension"])
+    first = get_known_kb_conditions(vs)
+    assert "diabetes" in first
+    assert "celiac disease" in first
+    assert hasattr(vs, "_clarifier_conditions_cache")
+
+    # Identical snapshot returns cached list
+    second = get_known_kb_conditions(vs)
+    assert second == first
+
+    # Mutating underlying conditions refreshes the cache
+    vs._conditions.append("Asthma")
+    updated = get_known_kb_conditions(vs)
+    assert "asthma" in updated
+
+
+def test_get_known_kb_conditions_handles_missing_or_failing_store():
+    assert get_known_kb_conditions(None) == []
+    assert get_known_kb_conditions(object()) == []
+    assert get_known_kb_conditions(BrokenVectorStore()) == []
+
+
+# =======================================================================
+# 2. Candidate Matching & Edge-Case Guards (harvest_subject_suggestion)
+# =======================================================================
+
+
+def test_harvest_suggestion_from_vector_store_and_multiword_fallback():
+    vs = StubVectorStore(["Hypertension", "Diabetes", "Asthma"])
+
+    # Multi-word topic falls back to individual non-generic tokens (>= 5 chars)
+    intent = resolve_query_intent("How is chronic hypertention treated?")
+    suggested, is_ambiguous = harvest_subject_suggestion(intent, vs=vs)
+    assert suggested == "hypertension"
+    assert is_ambiguous is False
+
+
+def test_harvest_suggestion_ignores_shared_generic_qualifiers():
+    # "lupus disease" vs "lyme disease" share "disease", but core tokens ("lupus" vs "lyme") differ
+    vs = StubVectorStore(["Lyme Disease"])
+    intent = resolve_query_intent("What is lupus disease?")
+    suggested, is_ambiguous = harvest_subject_suggestion(intent, vs=vs)
+    assert suggested is None
+    assert is_ambiguous is False
+
+
+def test_harvest_suggestion_guards_short_and_exact_topics():
+    vs = StubVectorStore(["Flu", "Diabetes"])
+
+    # Topics shorter than 4 characters are skipped to avoid false-positive typo prompts
+    short_intent = resolve_query_intent("What is flx?")
+    assert harvest_subject_suggestion(short_intent, vs=vs) == (None, False)
+
+    # Exact KB match is discarded rather than suggested back to the user
+    exact_intent = resolve_query_intent("What is diabetes?")
+    assert harvest_subject_suggestion(exact_intent, vs=vs) == (None, False)
+
+
+# =======================================================================
+# 3. Clarification Reply Classification (classify_clarification_reply)
+# =======================================================================
+
+
+def test_classify_clarification_reply_categories():
+    assert classify_clarification_reply("Yes, please!") == "affirmed"
+    assert classify_clarification_reply("No thanks") == "declined"
+    assert classify_clarification_reply("Actually, tell me about asthma.") == "unrelated"
+
+
+# =======================================================================
+# 4. End-to-End Typo Clarification & Dialogue Flow
+# =======================================================================
 
 
 def test_misspelled_diabates_harvests_diabetes_and_asks_clarification():
@@ -92,7 +186,8 @@ def test_user_says_no_declines_suggestion_without_retrieving_under_diabetes():
     assert out["requires_retrieval"] is False
     assert out["is_affirmation_response"] is True
     assert "will not search under that condition" in out["agent_response"]
-    
+
+
 def test_ambiguous_candidates_ask_user_to_clarify_without_suggesting_one():
     intent = resolve_query_intent("What is the treatment for hypetension?")
     rejected_docs = [
