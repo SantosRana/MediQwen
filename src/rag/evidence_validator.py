@@ -15,6 +15,7 @@ from tools.intent_resolver import (
 )
 from tools.text_utils import (
     GENERIC_QUALIFIERS,
+    content_tokens,
     mentions_subject,
     scaffold_tokens,
     stem,
@@ -94,6 +95,14 @@ def build_evidence_note(status: str, reason: str) -> Optional[str]:
         "gaps from general medical knowledge."
     )
 
+def _score_narrative_match(query_toks: set[str], doc_text: str) -> int:
+    """Score a chunk against a subjectless symptom narrative via non-generic tokens."""
+    if not query_toks:
+        return 0
+    doc_toks = content_tokens(doc_text)
+    min_required = min(2, len(query_toks))
+    return 1 if len(query_toks & doc_toks) >= min_required else 0
+
 
 def _score_topic_match(
     topic_variant: str,
@@ -142,13 +151,18 @@ def validate_evidence(
     raw_wanted = list(intent.intents or [])
     explicit_intent = bool(raw_wanted)
     wanted = raw_wanted if explicit_intent else ["overview"]
-    topic = (intent.subject or extract_standalone_topic(intent) or "").strip()
-    if not topic:
+
+    explicit_subject = (intent.subject or "").strip()
+    fallback_topic = (extract_standalone_topic(intent) or "").strip()
+    if not explicit_subject and not fallback_topic:
         return [], INSUFFICIENT, "no_subject"
 
-    topic_variants = _expand_topic_aliases(topic)
-    if not topic_variants:
+    topic_variants = _expand_topic_aliases(explicit_subject) if explicit_subject else []
+    narrative_toks = content_tokens(fallback_topic) if not explicit_subject else set()
+    if explicit_subject and not topic_variants:
         return [], INSUFFICIENT, "subject_mismatch"
+    if not explicit_subject and not narrative_toks:
+        return [], INSUFFICIENT, "no_subject"
 
     scope = str(getattr(intent, "scope", "") or "").upper()
 
@@ -158,26 +172,32 @@ def validate_evidence(
         condition = meta.get("condition", "")
         title = meta.get("title", "")
         header = meta.get("section_header", "") or ""
-        cond_toks = _toks(condition)
-        title_toks = _toks(title)
-        named = cond_toks | title_toks
-        doc_quals = named & _CLINICAL_QUALIFIERS
         body_text = getattr(doc, "page_content", "") or ""
-        norm_body = _normalize_phrase(body_text)
 
-        rank = max(
-            _score_topic_match(
-                variant,
-                cond_toks,
-                title_toks,
-                named,
-                doc_quals,
-                norm_body,
-                body_text,
-                scope,
+        if explicit_subject:
+            cond_toks = _toks(condition)
+            title_toks = _toks(title)
+            named = cond_toks | title_toks
+            doc_quals = named & _CLINICAL_QUALIFIERS
+            norm_body = _normalize_phrase(body_text)
+            rank = max(
+                _score_topic_match(
+                    variant,
+                    cond_toks,
+                    title_toks,
+                    named,
+                    doc_quals,
+                    norm_body,
+                    body_text,
+                    scope,
+                )
+                for variant in topic_variants
             )
-            for variant in topic_variants
-        )
+        else:
+            rank = _score_narrative_match(
+                narrative_toks,
+                f"{condition} {title} {header} {body_text}",
+            )
 
         if rank:
             matched = {

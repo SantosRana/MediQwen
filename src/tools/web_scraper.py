@@ -14,6 +14,7 @@ from config.settings import TRUSTED_WEB_SOURCES
 from tools.text_utils import is_allowed_domain, match_trusted_source
 
 logger = logging.getLogger("medigemma_scraper")
+logging.getLogger("primp").setLevel(logging.WARNING)
 
 
 # Static-HTML exclusions for any trusted domains that require JS rendering
@@ -109,7 +110,7 @@ class MedicalWebScraper:
                         break
 
                     domain_query = f"site:{domain} {query}"
-                    logger.info("Searching trusted domain: %s", domain_query)
+                    logger.debug("Searching trusted domain: %s", domain_query)
 
                     try:
                         results = list(
@@ -222,7 +223,7 @@ class MedicalWebScraper:
 
         Includes post-redirect hostname verification and HTML Content-Type validation.
         """
-        logger.info("📄 Re-structuring text layers into unified MD format from: %s", url)
+        logger.debug("📄 Re-structuring text layers into unified MD format from: %s", url)
         try:
             response = self.session.get(
                 url,

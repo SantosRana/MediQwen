@@ -22,6 +22,8 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
     force=True,
 )
+for _noisy_logger in ("primp", "ddgs", "httpx", "httpcore"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 logger = logging.getLogger("api_server")
 
 # Enforce clean workspace paths

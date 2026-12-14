@@ -107,11 +107,20 @@ _EMERGENCY_PATTERNS = tuple(
         r"\b(unconscious|unresponsive|passed out|blacked out|collapsed)\b",
         r"\b(won't|will not|can't|cannot|not)\s+(wake up|be woken|be awakened|waking up)\b",
         r"\bnot responding to (me|us|anyone|voice|touch|calls?)\b",
-        # Breathing
+        # Breathing & airway angioedema
         r"\b(not breathing|stopped breathing|isn't breathing|can't breathe|"
         r"cannot breathe|struggling to breathe|gasping for (air|breath))\b",
         r"\b(choking|chokes)\b",
-        r"\b(throat|tongue|face)\s+(is\s+)?(swelling|swollen|closing)\b",
+        r"\b(throat|tongue|lips?|face)\s+(is\s+|are\s+|feels?\s+)?(swelling|swollen|closing(\s+up)?)\b",
+        # Acute post-exposure airway compromise / systemic anaphylaxis
+        r"\b(ate|eaten|ingested|took|taken|stung|bitten|allergic reaction)\b.{0,60}"
+        r"\b(throat\s+(feels?\s+|is\s+)?(tight|closing|swelling|swollen|itchy)|"
+        r"tight\s+throat|trouble\s+(breathing|swallowing)|difficulty\s+(breathing|swallowing)|"
+        r"hard\s+to\s+(breathe|swallow)|wheezing|hives)\b",
+        r"\bthroat\s+(feels?\\s+|is\s+)?(tight|closing|swelling|swollen)\b.{0,50}"
+        r"\b(ate|eaten|peanut\w*|nut\w*|shellfish|shrimp|egg\w*|milk|soy|sesame|"
+        r"bee|wasp|sting|stung|medicat\w*|antibiotic\w*|penicillin|allergic|allergy|"
+        r"hives|wheezing|trouble\s+(breathing|swallowing)|hard\s+to\s+swallow)\b",
         # Cardiac / stroke / seizure / anaphylaxis (present-tense, active)
         r"\b(severe|crushing|intense|sudden)\b.{0,20}\bchest\s+(pain|pressure|tightness)\b",
         r"\bchest\s+(pain|pressure|tightness)\b.{0,40}\b(radiat\w+|spread\w*)\b.{0,20}\b(arm|jaw|back)\b",

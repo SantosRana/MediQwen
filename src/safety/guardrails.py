@@ -177,7 +177,13 @@ class Guardrails:
         r"no\s+reason\s+to\s+live|better\s+off\s+dead)\b",
         re.IGNORECASE,
     )
-    
+    _LOCAL_EMERGENCY_NUM_RE = re.compile(
+        r"\b(call|dial|ring|contact)\s+(?:999|911|000)(?:\s*(?:or|/)\s*(?:112|999|911))?\b",
+        re.IGNORECASE,
+    )
+    EMERGENCY_COUNTRY_EXAMPLES = (
+        "911 in the USA, 999 in the UK, 119 in South Korea, or 102 in Nepal"
+    )
     def __init__(self) -> None:
         logger.info("⚡ MediQwen Guardrails Safety Engine Online.")
 
@@ -272,6 +278,22 @@ class Guardrails:
             )
 
         return True, clean
+    
+    def _normalize_emergency_numbers(
+        self, text: str, include_examples_once: bool = False
+    ) -> str:
+        """Replace regional dispatch numbers; optionally include country examples on the first hit."""
+        seen = False
+
+        def _repl(match: re.Match) -> str:
+            nonlocal seen
+            verb = match.group(1)
+            if include_examples_once and not seen:
+                seen = True
+                return f"{verb} your local emergency services ({self.EMERGENCY_COUNTRY_EXAMPLES})"
+            return f"{verb} your local emergency services"
+
+        return self._LOCAL_EMERGENCY_NUM_RE.sub(_repl, text)
 
     def apply_output_guardrails(
         self, response_text: str, risk_metadata: Optional[Dict[str, Any]] = None
@@ -289,15 +311,23 @@ class Guardrails:
             processed = pattern.sub(replacement, processed)
 
         risk_level = str(risk_metadata.get("risk_level", "")).upper()
+        needs_banner = (
+            risk_level == "EMERGENCY" and "Emergency Guidance" not in processed
+        )
+        processed = self._normalize_emergency_numbers(
+            processed, include_examples_once=not needs_banner
+        )
+
         if risk_level == "EMERGENCY":
             banner = (
                 "🚨 **Emergency Guidance**\n\n"
                 "Your symptoms may indicate a medical emergency. Contact your "
-                "local emergency services immediately or go to the nearest "
-                "emergency department. Do not delay seeking urgent medical care.\n\n"
+                f"local emergency services immediately ({self.EMERGENCY_COUNTRY_EXAMPLES}) "
+                "or go to the nearest emergency department. Do not delay seeking "
+                "urgent medical care.\n\n"
                 "───────────────────────────────────────\n\n"
             )
-            if "Emergency Guidance" not in processed:
+            if needs_banner:
                 processed = banner + processed
             return processed
 
