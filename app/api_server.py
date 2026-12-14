@@ -30,8 +30,9 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 # Import compiled graph app after logging is configured
-from agent.graph import app as clinical_graph_app
+from agent.graph import build_graph
 
+clinical_graph_app = build_graph()
 server = FastAPI(title="MediQwen Clinical Backend Engine")
 app = server  # alias: both `uvicorn app.api_server:app` and `uvicorn app.api_server:server` work
 
