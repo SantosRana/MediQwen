@@ -46,64 +46,57 @@ The project is designed to keep patient prompts and images within the local infe
 
 ## System Architecture
 
-```mermaid
-flowchart TD
-    A(["User Input<br/>Text and/or Image"])
+```User Input (Text and/or Image)
+        │
+        ▼
+1. Dialogue Manager
+   ├── Input Guardrails
+   ├── Scope Classifier (Text) / Image Detection
+   └── FSM Switchboard
+        │
+        ├── Blocked / Out-of-Scope ─────► Safe Refusal
+        │
+        ├── Chat (Casual) ──────────────► Local Qwen Generator
+        │
+        ├── Clinical / Nutrition Text ──► Stage 2 (Risk Classifier)
+        │
+        └── Multimodal Input ───────────► Multimodal Processor
+                                                │
+                                                ▼
+2. Risk & Clinical Analysis (Risk Classifier) ◄─┘
+   ├── Text Input
+   │   ├── No Retrieval Required ─────► Generator
+   │   └── Retrieval Required ────────► Evidence Retrieval
+   │
+   └── Image Input
+       └── Stage 1: Visual Subject Extractor
+           ├── Non-medical Image ─────► Safe Refusal
+           ├── Visual-only Response ──► Generator
+           └── Medical / Uncertain ───► Evidence Retrieval
 
-    subgraph S1["1. Input Processing & Routing"]
-        DM["Dialogue Manager<br/>FSM & Input Guardrails"]
-        MMP["Multimodal Processor<br/>Image Normalization & Base64"]
+3. Evidence Retrieval & Validation
+   ├── Local Hybrid Retrieval
+   │   ├── Trusted Evidence ──────────► Generator
+   │   ├── Offline Partial Evidence ──► Generator
+   │   ├── Online & Missing Evidence ─► Web Fallback
+   │   ├── Offline Multimodal /
+   │   │   Emergency Miss ────────────► Generator
+   │   └── Offline Non-emergency Miss ► Safe Refusal
+   │
+   └── Allowlisted Web Fallback
+       ├── Verified Context ──────────► Generator
+       ├── Unverified Multimodal /
+       │   Emergency Miss ────────────► Generator
+       └── Unverified Non-emergency ─► Safe Refusal
 
-        A --> DM
-        DM -->|Blocked| REF["Safe Refusal"]
-        DM -->|Chat| GEN["Local Qwen Generator"]
-        DM -->|Clinical Text| CLF["Risk Classifier"]
-        DM -->|Image Input| MMP
-        MMP --> CLF
-    end
-
-    subgraph S2["2. Clinical Analysis"]
-        VSE["Stage 1: Visual Subject Extractor"]
-        CLF -->|Text: No Retrieval| GEN
-        CLF -->|Text: Retrieval Required| RET["Evidence Retrieval"]
-        CLF -->|Image Attached| VSE
-
-        VSE -->|Non-medical Image| REF
-        VSE -->|Visual-only: No Retrieval| GEN
-        VSE -->|Medical / Uncertain: Retrieval Required| RET
-    end
-
-    subgraph S3["3. Evidence Retrieval & Validation"]
-        RET["Local Hybrid Retriever<br/>ChromaDB + BM25"]
-        WEB["Allowlisted Web Fallback<br/>Evidence Validation"]
-
-        RET -->|Trusted Local Evidence<br/>or Offline Partial Evidence| GEN
-        RET -->|Missing / Unverified<br/>Online Mode| WEB
-        RET -->|Offline Miss<br/>Multimodal or Emergency| GEN
-        RET -->|Offline Miss<br/>Non-emergency Text| REF
-
-        WEB -->|Verified Context<br/>Multimodal or Emergency| GEN
-        WEB -->|Unverified<br/>Non-emergency Text| REF
-    end
-
-    subgraph S4["4. Response Generation"]
-        GEN["Local Qwen 3.5 via Ollama<br/>Evidence-Grounded Generation"]
-        OUT(["Final Response"])
-        GEN --> OUT
-        REF --> OUT
-    end
-
-    classDef input fill:#e8f0fe,stroke:#4285f4,color:#174ea6
-    classDef process fill:#e8f5e9,stroke:#43a047,color:#1b5e20
-    classDef retrieval fill:#fff3e0,stroke:#fb8c00,color:#8a4b08
-    classDef output fill:#ede7f6,stroke:#7e57c2,color:#4527a0
-    classDef safety fill:#fce8e6,stroke:#e53935,color:#b71c1c
-
-    class A input
-    class DM,MMP,CLF,VSE process
-    class RET,WEB retrieval
-    class GEN,OUT output
-    class REF safety
+4. Response Generation
+   └── Local Qwen 3.5 via Ollama
+       ├── Evidence-Grounded Synthesis (text queries)
+       ├── Stage 2: Multimodal Visual Triage (image queries)
+       └── Output Guardrails
+                │
+                ▼
+     Final Response (or Safe Refusal)
 ```
 
 
