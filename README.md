@@ -48,31 +48,62 @@ The project is designed to keep patient prompts and images within the local infe
 
 ```mermaid
 flowchart TD
-    A[User text and/or image] --> B[Input guardrails]
+    A(["User Input<br/>Text and/or Image"])
 
-    B -->|Blocked| R[Safe refusal]
-    B -->|Text only| D[Dialogue manager and scope classifier]
-    B -->|Image attached| E[Multimodal processing]
+    subgraph S1["1. Input Processing & Routing"]
+        DM["Dialogue Manager<br/>FSM & Input Guardrails"]
+        MMP["Multimodal Processor<br/>Image Normalization & Base64"]
 
-    D -->|Out of scope| R
-    D -->|Casual| G[Local Qwen generator]
-    D -->|Medical or nutrition| F[Risk assessment]
+        A --> DM
+        DM -->|Blocked| REF["Safe Refusal"]
+        DM -->|Chat| GEN["Local Qwen Generator"]
+        DM -->|Clinical Text| CLF["Risk Classifier"]
+        DM -->|Image Input| MMP
+        MMP --> CLF
+    end
 
-    E --> F
-    F --> H{Retrieval required?}
+    subgraph S2["2. Clinical Analysis"]
+        VSE["Stage 1: Visual Subject Extractor"]
+        CLF -->|Text: No Retrieval| GEN
+        CLF -->|Text: Retrieval Required| RET["Evidence Retrieval"]
+        CLF -->|Image Attached| VSE
 
-    H -->|No| G
-    H -->|Yes| I[Retrieval query preparation]
+        VSE -->|Non-medical Image| REF
+        VSE -->|Visual-only: No Retrieval| GEN
+        VSE -->|Medical / Uncertain: Retrieval Required| RET
+    end
 
-    I --> J[Local ChromaDB knowledge base]
-    J -->|Relevant evidence| G
-    J -->|Insufficient evidence, online| K[Allowlisted web fallback]
-    J -->|Insufficient evidence, offline| L[Offline limitation response]
+    subgraph S3["3. Evidence Retrieval & Validation"]
+        RET["Local Hybrid Retriever<br/>ChromaDB + BM25"]
+        WEB["Allowlisted Web Fallback<br/>Evidence Validation"]
 
-    K --> G
-    G --> M[Final response]
-    R --> M
-    L --> M
+        RET -->|Trusted Local Evidence<br/>or Offline Partial Evidence| GEN
+        RET -->|Missing / Unverified<br/>Online Mode| WEB
+        RET -->|Offline Miss<br/>Multimodal or Emergency| GEN
+        RET -->|Offline Miss<br/>Non-emergency Text| REF
+
+        WEB -->|Verified Context<br/>Multimodal or Emergency| GEN
+        WEB -->|Unverified<br/>Non-emergency Text| REF
+    end
+
+    subgraph S4["4. Response Generation"]
+        GEN["Local Qwen 3.5 via Ollama<br/>Evidence-Grounded Generation"]
+        OUT(["Final Response"])
+        GEN --> OUT
+        REF --> OUT
+    end
+
+    classDef input fill:#e8f0fe,stroke:#4285f4,color:#174ea6
+    classDef process fill:#e8f5e9,stroke:#43a047,color:#1b5e20
+    classDef retrieval fill:#fff3e0,stroke:#fb8c00,color:#8a4b08
+    classDef output fill:#ede7f6,stroke:#7e57c2,color:#4527a0
+    classDef safety fill:#fce8e6,stroke:#e53935,color:#b71c1c
+
+    class A input
+    class DM,MMP,CLF,VSE process
+    class RET,WEB retrieval
+    class GEN,OUT output
+    class REF safety
 ```
 
 

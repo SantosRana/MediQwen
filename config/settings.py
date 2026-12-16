@@ -426,6 +426,7 @@ SUBJECT_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("ringworm", "tinea", "tinea corporis"),
     ("athlete's foot", "tinea pedis"),
     ("jock itch", "tinea cruris"),
+    ("acne", "acne vulgaris"),
     ("cold sore", "cold sores", "fever blister", "herpes labialis"),
     ("canker sore", "canker sores", "aphthous ulcer", "aphthous ulcers"),
     ("warts", "wart", "verruca", "verrucae"),
@@ -442,6 +443,18 @@ SUBJECT_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
     ("whooping cough", "pertussis"),
     ("lockjaw", "tetanus"),
     ("hydrophobia", "rabies"),
+    
+    # --- Additional Clinical Synonym Groups ---
+    ("copd", "chronic obstructive pulmonary disease"),
+    ("pneumonia", "lung infection"),
+    ("asthma", "bronchial asthma"),
+    ("stroke", "cerebrovascular accident"),
+    ("epilepsy", "seizure disorder"),
+    ("anemia", "anaemia"),
+    ("osteoporosis", "porous bone disease"),
+    ("appendicitis", "inflammation of the appendix"),
+    ("cellulitis", "bacterial skin infection"),
+    ("oral thrush", "oral candidiasis", "mouth candidiasis"),
 )
 
 SUBJECT_ALIASES: Dict[str, Tuple[str, ...]] = {
