@@ -61,26 +61,39 @@ def get_image_processor() -> MedicalImageProcessor:
     return MedicalImageProcessor()
 
 
+_LEADING_DET_RE = re.compile(
+    r"^\s*(?:a|an|the|this|that|my|your|our|his|her|their|some)\s+",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_OVERLONG_TRIM_RE = re.compile(
+    r"\s+\b(?:in|on|at|after|before|during|from|with|without|by|for|"
+    r"that|which|who|when|where|while|because|caused|due|vs\.?|versus)\b.*$",
+    re.IGNORECASE,
+)
+
+
 def extract_dynamic_subject(query_lower: str) -> Optional[str]:
     """Attempt dynamic subject extraction from precompiled DYNAMIC_SUBJECT_PATTERNS."""
     for pattern in DYNAMIC_SUBJECT_PATTERNS:
         match = pattern.search(query_lower)
-        if match:
-            extracted_raw = match.group(1).strip()
-            clean_subject = re.sub(
-                r"^\s*(?:a|an|the|this|that|my|some)\s+",
-                "",
-                extracted_raw,
-                flags=re.IGNORECASE,
-            ).strip()
+        if not match:
+            continue
+        clean_subject = _LEADING_DET_RE.sub("", match.group(1).strip()).strip()
+        if not clean_subject:
+            continue
 
-            if clean_subject and not is_usable_subject(clean_subject):
-                logger.info(
-                    "🚫 Dynamic subject rejected (not a usable topic): '%s'",
-                    clean_subject,
-                )
-            elif clean_subject:
-                return clean_subject
+        if not is_usable_subject(clean_subject):
+            if len(clean_subject.split()) > 5:
+                trimmed = _DYNAMIC_OVERLONG_TRIM_RE.sub("", clean_subject).strip()
+                if trimmed and trimmed != clean_subject and is_usable_subject(trimmed):
+                    return trimmed
+            logger.info(
+                "🚫 Dynamic subject rejected (not a usable topic): '%s'",
+                clean_subject,
+            )
+            continue
+        return clean_subject
     return None
 
 

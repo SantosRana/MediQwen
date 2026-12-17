@@ -9,6 +9,7 @@ from config.settings import (
     NON_TOPIC_WORDS,
     PRONOUN_RE,
     SCAFFOLD_WORDS,
+    match_medical_subject,
 )
 from tools.text_utils import (
     detect_search_domain,
@@ -334,24 +335,37 @@ def _is_relational(query: str) -> bool:
     return len(segs) > 1 and bool(scaffold_tokens(segs[0])) and bool(scaffold_tokens(segs[-1]))
 
 
+def _mask_subject_phrase(query_lower: str, subject: Optional[str]) -> str:
+    """Blank out the exact subject phrase so words inside condition names don't trigger intents."""
+    if not subject:
+        return query_lower
+    parts = [re.escape(p) for p in re.split(r"[\s\-]+", subject.strip().lower()) if p]
+    if not parts:
+        return query_lower
+    subject_rx = re.compile(r"\b" + r"[\s\-]+".join(parts) + r"\b", re.IGNORECASE)
+    return subject_rx.sub(" ", query_lower)
+
+
 def _extract_intents(
     query_lower: str,
     scope: Optional[str] = None,
     limit: int = 3,
     include_intake: bool = False,
+    subject: Optional[str] = None,
 ) -> Tuple[str, ...]:
     is_nutrition = (
         scope.upper() == "NUTRITION"
         if scope is not None
         else detect_search_domain(query_lower) == "nutrition"
     )
+    probe = _mask_subject_phrase(query_lower, subject)
     intents = []
     for name, rx in _INTENT_REGEX.items():
         if name == "recommended_intake" and not (
-            include_intake or is_nutrition or _EXPLICIT_INTAKE_RE.search(query_lower)
+            include_intake or is_nutrition or _EXPLICIT_INTAKE_RE.search(probe)
         ):
             continue
-        if rx.search(query_lower):
+        if rx.search(probe):
             intents.append(name)
     return tuple(intents[:limit])
 
@@ -446,7 +460,7 @@ def resolve_query_intent(
     return QueryIntent(
         user_query=user_query,
         subject=subject,
-        intents=_extract_intents(q, scope=scope),
+        intents=_extract_intents(q, scope=scope, subject=subject),
         location=location,
         clean_query=normalize_query(user_query),
         scope=scope,
@@ -545,7 +559,7 @@ def merge_clarification_query(pending_query: str, entity_reply: str) -> Optional
     if not entity or not is_usable_subject(entity):
         return None
 
-    if _extract_intents(entity.lower(), include_intake=True):
+    if _extract_intents(entity.lower(), include_intake=True, subject=match_medical_subject(entity)):
         return None
 
     pq = pending_query.strip()

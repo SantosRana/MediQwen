@@ -43,20 +43,39 @@ _CLINICAL_QUALIFIERS = frozenset({
 })
 _GENERIC_QUALIFIERS = frozenset(stem(w) for w in GENERIC_QUALIFIERS)
 
+# Pure UK->US orthographic equivalents; add single-word spelling pairs here as needed.
+_UK_TO_US_TERMS = {
+    "anaemia": "anemia",
+}
+_UK_TO_US_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _UK_TO_US_TERMS) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _canon_spelling(text: str) -> str:
+    return _UK_TO_US_RE.sub(lambda m: _UK_TO_US_TERMS[m.group(0).lower()], text)
+
 
 def _normalize_phrase(text: str) -> str:
-    return _NORM_SPACE_RE.sub(" ", (text or "").lower()).strip()
+    return _canon_spelling(_NORM_SPACE_RE.sub(" ", (text or "").lower()).strip())
 
 
 def _toks(text: str) -> set[str]:
-    return {stem(t) for t in scaffold_tokens(text)}
+    return {stem(_canon_spelling(t)) for t in scaffold_tokens(text)}
 
 
 def _expand_topic_aliases(topic: str) -> List[str]:
-    norm = _normalize_phrase(topic)
-    if not norm:
+    raw_norm = _NORM_SPACE_RE.sub(" ", (topic or "").lower()).strip()
+    if not raw_norm:
         return []
-    return [norm, *SUBJECT_ALIASES.get(norm, ())]
+    canon_norm = _canon_spelling(raw_norm)
+    candidates = (
+        canon_norm,
+        *SUBJECT_ALIASES.get(raw_norm, ()),
+        *SUBJECT_ALIASES.get(canon_norm, ()),
+    )
+    return list(dict.fromkeys(_normalize_phrase(v) for v in candidates if v))
 
 
 def build_evidence_note(status: str, reason: str) -> Optional[str]:
@@ -95,11 +114,12 @@ def build_evidence_note(status: str, reason: str) -> Optional[str]:
         "gaps from general medical knowledge."
     )
 
+
 def _score_narrative_match(query_toks: set[str], doc_text: str) -> int:
     """Score a chunk against a subjectless symptom narrative via non-generic tokens."""
     if not query_toks:
         return 0
-    doc_toks = content_tokens(doc_text)
+    doc_toks = content_tokens(_canon_spelling(doc_text))
     min_required = min(2, len(query_toks))
     return 1 if len(query_toks & doc_toks) >= min_required else 0
 
@@ -158,7 +178,11 @@ def validate_evidence(
         return [], INSUFFICIENT, "no_subject"
 
     topic_variants = _expand_topic_aliases(explicit_subject) if explicit_subject else []
-    narrative_toks = content_tokens(fallback_topic) if not explicit_subject else set()
+    narrative_toks = (
+        content_tokens(_canon_spelling(fallback_topic))
+        if not explicit_subject
+        else set()
+    )
     if explicit_subject and not topic_variants:
         return [], INSUFFICIENT, "subject_mismatch"
     if not explicit_subject and not narrative_toks:
@@ -228,14 +252,22 @@ def validate_evidence(
         if matching:
             picked.append(matching[0])
 
+    # Restrict backfill to exact-subject (rank 2) hits once one is selected,
+    # so broader rank 1 articles do not dilute verified evidence.
+    pool = (
+        [n for n in order if items[n][1] == 2]
+        if any(items[n][1] == 2 for n in picked)
+        else order
+    )
+
     # Preserve relevant subject-matched context when no requested
     # intent section was found, or backfill without diluting explicit intents.
     if explicit_intent:
-        picked += [n for n in order if items[n][2] and n not in picked]
+        picked += [n for n in pool if items[n][2] and n not in picked]
         if not picked:
-            picked = order[:keep]
+            picked = pool[:keep]
     else:
-        picked += [n for n in order if n not in picked]
+        picked += [n for n in pool if n not in picked]
 
     selected_indices = picked[:keep]
     kept = [items[n][0] for n in selected_indices]

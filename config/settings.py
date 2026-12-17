@@ -389,7 +389,12 @@ _RAW_MEDICAL_SUBJECT_PATTERNS: Tuple[str, ...] = (
     r"\b(cavit(?:y|ies))\b",
 
     # --- Hematological & Oncology ---
-    r"\b(anemia)\b",
+    # --- Hematological & Oncology ---
+    r"\b("
+    r"(?:iron|vitamin\s*b12|b12|folate|folic\s+acid)[\s-]+deficiency\s+an(?:e|ae)mia"
+    r"|(?:sickle\s+cell|pernicious|aplastic|hemolytic|megaloblastic)\s+an(?:e|ae)mia"
+    r"|an(?:e|ae)mia"
+    r")\b",
     r"\b(blood clots?|deep vein thrombosis|dvt)\b",
     r"\b(cancers?|tumors?|leukemia|lymphoma)\b",
 
@@ -501,7 +506,14 @@ SUBJECT_EXTRACTION_INTENTS: Tuple[str, ...] = (
     "medication options",
     "how to cure",
     "symptoms",
+    "symptom",
     "warning signs",
+    "signs",
+    "sign",
+    "causes",
+    "cause",
+    "prevention",
+    "preventive measures",
     "diagnosis",
     "complications",
     "side effects",
